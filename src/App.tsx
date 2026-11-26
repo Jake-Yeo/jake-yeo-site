@@ -1,7 +1,9 @@
 import { useEffect } from 'react';
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom';
+import SandField from './components/SandField';
 import SiteHeader from './components/SiteHeader';
 import { getExperienceBySlug } from './experience';
+import useCardSpotlight from './hooks/useCardSpotlight';
 import HomePage, { Footer } from './pages/HomePage';
 
 const RouteEffects = ({ title }: { title: string }) => {
@@ -176,8 +178,11 @@ const UnknownRoutePage = ({ experienceRoute = false }: { experienceRoute?: boole
 };
 
 function App() {
+  useCardSpotlight();
+
   return (
     <BrowserRouter>
+      <SandField />
       <Routes>
         <Route path="/" element={<HomePage />} />
         <Route path="/experience" element={<Navigate to="/#experience" replace />} />

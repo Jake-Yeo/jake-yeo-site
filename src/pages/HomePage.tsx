@@ -122,6 +122,7 @@ const HomePage = () => {
             </div>
           </div>
           <a className="hero__scroll" href="#experience" aria-label="Jump to experience">↓</a>
+          <p className="hero__hint" aria-hidden="true">Move your cursor through the sand · <span>click</span> to ripple</p>
         </section>
 
         <section className="section" id="experience" aria-labelledby="experience-title">
@@ -184,6 +185,7 @@ const HomePage = () => {
               {portfolioProjects.map((project, index) => (
                 <article className={`project card reveal ${project.featured ? 'project--featured' : ''}`} key={project.name} style={{ '--reveal-delay': `${(index % 2) * 80}ms` } as CSSProperties}>
                   <div className="project__body">
+                    <span className="project__index" aria-hidden="true">{String(index + 1).padStart(2, '0')} <span>/ {String(portfolioProjects.length).padStart(2, '0')}</span></span>
                     <div className="project__top">
                       <div className="project__heading"><h3 className="project__name">{project.name}</h3><span className="project__year">{project.year}</span></div>
                       {project.award && <span className="project__award">{project.award}</span>}

@@ -66,7 +66,8 @@ describe('portfolio routes and interactions', () => {
     expect(caseStudyLinks[1]).toHaveAttribute('href', '/experience/invoke-media');
     expect(container.querySelectorAll('.experience__row')).toHaveLength(2);
     expect(container.querySelectorAll('.skills__band-row')).toHaveLength(3);
-    expect(container.querySelectorAll('.project')).toHaveLength(5);
+    expect(container.querySelectorAll('.project')).toHaveLength(6);
+    expect(screen.getByRole('heading', { name: 'Sandscript', exact: true })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Application building blocks' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Infrastructure and workflow' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Sum-Up Sundae', exact: true })).toBeInTheDocument();

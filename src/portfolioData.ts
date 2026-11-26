@@ -14,6 +14,19 @@ export type PortfolioProject = {
 
 export const portfolioProjects: readonly PortfolioProject[] = [
   {
+    name: 'Sandscript',
+    year: '2026',
+    tagline: 'A kid-friendly programming language that runs a live falling-sand world.',
+    description:
+      'A five-person UBC CPSC 410 project that won 1st place out of 13 teams in the course DSL competition: a near-plain-English language with elements, inheritance, functions, loops, and interaction rules. Programs compile through an ANTLR lexer and parser, AST validator, and builder in one web worker, then simulate at 30 ticks per second on a 128 × 128 grid in another. I built the interpreter, covering expression evaluation, conditionals, loops, function calls, and method contexts, then delivered a polish pass with a new interface, a six-step tutorial, a language guide, example presets, saved scripts, and new built-ins.',
+    technologies: ['TypeScript', 'React', 'ANTLR', 'Vite', 'Tailwind', 'Web Workers', 'OffscreenCanvas', 'Bun'],
+    images: ['/pics/sandScript/ss-1.webp', '/pics/sandScript/ss-2.webp', '/pics/sandScript/ss-3.webp', '/pics/sandScript/ss-4.webp'],
+    links: [{ label: 'Source', href: 'https://github.com/Jake-Yeo/sandscript' }],
+    award: '1st of 13 teams · DSL competition',
+    featured: true,
+    coverPosition: 'right center',
+  },
+  {
     name: 'Sum-Up Sundae',
     year: '2025',
     tagline: 'Weekly video check-ins that keep groups of friends connected.',

@@ -21,11 +21,36 @@ const Icon = ({ name }: { name: 'github' | 'linkedin' | 'menu' | 'close' | 'arro
 
 const homeHref = (hash: string, onHome: boolean) => onHome ? hash : `/${hash}`;
 
+const spySections = ['about', 'experience', 'skills', 'projects', 'education', 'contact'];
+
+/** Highlights the rail link for whichever home section is in the middle of the viewport. */
+const useActiveSection = (enabled: boolean) => {
+  const [active, setActive] = useState('about');
+
+  useEffect(() => {
+    if (!enabled || !('IntersectionObserver' in window)) return;
+    const sections = spySections
+      .map((id) => document.getElementById(id))
+      .filter((section): section is HTMLElement => Boolean(section));
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) setActive(entry.target.id === 'education' ? 'projects' : entry.target.id);
+      });
+    }, { rootMargin: '-45% 0px -50% 0px' });
+    sections.forEach((section) => observer.observe(section));
+    return () => observer.disconnect();
+  }, [enabled]);
+
+  return active;
+};
+
 const SiteHeader = () => {
   const location = useLocation();
   const [open, setOpen] = useState(false);
   const onHome = location.pathname === '/';
   const onExperience = location.pathname.startsWith('/experience');
+  const activeSection = useActiveSection(onHome);
+  const linkClass = (section: string) => `nav__link ${onHome && activeSection === section ? 'is-active' : ''}`;
 
   useEffect(() => {
     setOpen(false);
@@ -45,8 +70,8 @@ const SiteHeader = () => {
         </div>
 
         <nav className="nav__links" aria-label="Primary navigation">
-          <a className={`nav__link ${onHome ? 'is-active' : ''}`} href={homeHref('#about', onHome)}>About</a>
-          <a className={`nav__link ${onExperience ? 'is-active' : ''}`} href={homeHref('#experience', onHome)}>Experience</a>
+          <a className={linkClass('about')} href={homeHref('#about', onHome)}>About</a>
+          <a className={`${linkClass('experience')} ${onExperience ? 'is-active' : ''}`} href={homeHref('#experience', onHome)}>Experience</a>
           <div className="nav__experience-links" aria-label="Experience case studies">
             {approvedExperiences.map((experience) => (
               <Link className="nav__experience-link" key={experience.slug} to={`/experience/${experience.slug}`}>
@@ -55,9 +80,9 @@ const SiteHeader = () => {
               </Link>
             ))}
           </div>
-          <a className="nav__link" href={homeHref('#skills', onHome)}>Skills</a>
-          <a className="nav__link" href={homeHref('#projects', onHome)}>Projects</a>
-          <a className="nav__link" href={homeHref('#contact', onHome)}>Contact</a>
+          <a className={linkClass('skills')} href={homeHref('#skills', onHome)}>Skills</a>
+          <a className={linkClass('projects')} href={homeHref('#projects', onHome)}>Projects</a>
+          <a className={linkClass('contact')} href={homeHref('#contact', onHome)}>Contact</a>
         </nav>
 
         <div className="nav__rail-footer">
