@@ -79,16 +79,18 @@ out vec4 fragColor;
 // uFixed: viewport-space fixed/sticky panels (do not move with scroll).
 const obstacleFns = `
 uniform sampler2D uObstacle; uniform sampler2D uFixed; uniform vec2 maskTransform; uniform vec2 scrollVelocity;
+// 0..1: page obstacles fade out while a touch device is scrolling (see loop).
+uniform float obstacleStrength;
 // Masks are uploaded unflipped (row 0 = top of the page), and flipped here:
 // Safari can ignore UNPACK_FLIP_Y_WEBGL for canvas uploads, which mirrored
 // every hitbox on iOS.
 vec2 fixedUv(vec2 uv) { return vec2(uv.x, 1.0 - uv.y); }
 float fixedAt(vec2 uv) { return textureLod(uFixed, fixedUv(uv), 0.0).r; }
 vec2 pageUv(vec2 uv) { return vec2(uv.x, uv.y * maskTransform.x + maskTransform.y); }
-float obstacle(vec2 uv) { return max(textureLod(uObstacle, pageUv(uv), 0.0).r, fixedAt(uv)); }
+float obstacle(vec2 uv) { return max(textureLod(uObstacle, pageUv(uv), 0.0).r * obstacleStrength, fixedAt(uv)); }
 // Blurred obstacle field from the masks' mipmaps: smooth, alias-free halos.
 float obstacleSoft(vec2 uv, float lod) {
-  return max(textureLod(uObstacle, pageUv(uv), lod).r, textureLod(uFixed, fixedUv(uv), max(lod - 1.0, 0.0)).r);
+  return max(textureLod(uObstacle, pageUv(uv), lod).r * obstacleStrength, textureLod(uFixed, fixedUv(uv), max(lod - 1.0, 0.0)).r);
 }
 float solid(vec2 uv) { return step(0.5, obstacle(uv)); }
 vec2 solidVelocity(vec2 uv) { return fixedAt(uv) > 0.5 ? vec2(0.0) : scrollVelocity; }
@@ -670,12 +672,18 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     };
 
     const scrollVelocity = { x: 0, y: 0 };
+    // Touch browsers scroll on a separate thread, so the obstacle map always
+    // trails the content a little while scrolling. On touch devices, page
+    // obstacles fade out during a scroll and back in once it settles.
+    let obstacleStrength = 1;
+    let lastScrollMove = -Infinity;
     const maskTransform = { a: 1, b: 0 };
     const bindObstacles = (u: Uniforms) => {
       gl.uniform1i(u.uObstacle, bind(6, pageTexture));
       gl.uniform1i(u.uFixed, bind(7, fixedTexture));
       gl.uniform2f(u.maskTransform, maskTransform.a, maskTransform.b);
       gl.uniform2f(u.scrollVelocity, scrollVelocity.x, scrollVelocity.y);
+      gl.uniform1f(u.obstacleStrength, obstacleStrength);
     };
 
     // ---- Simulation ----------------------------------------------------------
@@ -874,8 +882,10 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     const onTouchMove = (event: TouchEvent) => {
       const touch = event.touches[0];
       if (!enabled || !touch) return;
+      lastScrollMove = performance.now(); // a dragging finger is scrolling the page
       moveTo(touch.clientX, touch.clientY);
     };
+    const onScroll = () => { lastScrollMove = performance.now(); };
     const onTouchEnd = (event: TouchEvent) => {
       const touch = event.changedTouches[0];
       pointer.seen = false;
@@ -945,15 +955,18 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       const target = dt > 0 ? ((scrolled / viewHeight) * velocity.height) / dt : 0;
       scrollVelocity.y += (Math.max(-900, Math.min(900, target)) - scrollVelocity.y) * 0.5;
 
-      // Scrolling stirs the water too: a wake of soft puffs pushed along with
-      // the content, so swipes, wheel and momentum scrolling all make smoke.
-      if (Math.abs(scrolled) > 1) {
-        const push = (scrolled / viewHeight) * SPLAT_FORCE * 0.9;
-        const amount = Math.min(Math.abs(scrolled) / viewHeight * 30, 0.9);
-        for (let i = 0; i < 2; i += 1) {
-          splat(0.12 + Math.random() * 0.76, 0.25 + Math.random() * 0.5, (Math.random() - 0.5) * Math.abs(push) * 0.3, push,
-            currentColor(Math.random() * 0.1, amount), 1.8);
-        }
+      if (scrolled !== 0) lastScrollMove = now;
+      if (touchDevice) {
+        const target = now - lastScrollMove < 200 ? 0 : 1;
+        obstacleStrength += (target - obstacleStrength) * (target < obstacleStrength ? 0.4 : 0.1);
+        if (Math.abs(target - obstacleStrength) < 0.01) obstacleStrength = target;
+      }
+
+      // Mouse-wheel/trackpad scrolling stirs the smoke under the cursor only.
+      // (On touch devices the finger itself stirs it, via touchmove.)
+      if (!touchDevice && pointer.seen && Math.abs(scrolled) > 1) {
+        const push = (scrolled / viewHeight) * SPLAT_FORCE * 0.6;
+        splat(pointer.x, pointer.y, 0, push, currentColor(0, Math.min(Math.abs(scrolled) / viewHeight * 20, 0.7)));
       }
       queue.splice(0).forEach((run) => run());
       if (pointer.moved) {
@@ -1074,6 +1087,7 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
 
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('touchstart', onTouchStart, { passive: true });
     window.addEventListener('touchmove', onTouchMove, { passive: true });
     window.addEventListener('touchend', onTouchEnd, { passive: true });
@@ -1094,6 +1108,7 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       document.fonts?.removeEventListener?.('loadingdone', onFontsLoaded);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('scroll', onScroll);
       window.removeEventListener('touchstart', onTouchStart);
       window.removeEventListener('touchmove', onTouchMove);
       window.removeEventListener('touchend', onTouchEnd);
