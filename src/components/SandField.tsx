@@ -187,22 +187,47 @@ const SandField = ({ visible = true, running: runningProp = true }: SandFieldPro
       draw(0);
     };
 
-    const onPointerMove = (event: PointerEvent) => {
+    const moveTo = (clientX: number, clientY: number) => {
       if (!pointer.active) {
-        pointer.x = event.clientX;
-        pointer.y = event.clientY;
+        pointer.x = clientX;
+        pointer.y = clientY;
       }
-      pointer.tx = event.clientX;
-      pointer.ty = event.clientY;
+      pointer.tx = clientX;
+      pointer.ty = clientY;
       pointer.active = true;
     };
-    const onPointerLeave = () => { pointer.active = false; };
-    const onPointerUp = (event: PointerEvent) => {
-      if (event.pointerType !== 'mouse') pointer.active = false;
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      ripples.push({ x: event.clientX, y: event.clientY, start: performance.now() });
+    const ripple = (clientX: number, clientY: number) => {
+      ripples.push({ x: clientX, y: clientY, start: performance.now() });
       if (ripples.length > 4) ripples.shift();
+    };
+    const onPointerMove = (event: PointerEvent) => {
+      if (event.pointerType !== 'touch') moveTo(event.clientX, event.clientY);
+    };
+    const onPointerLeave = () => { pointer.active = false; };
+    const onPointerDown = (event: PointerEvent) => {
+      // Touches start scrolls, so they only ripple on a tap (see onTouchEnd).
+      if (event.pointerType !== 'touch') ripple(event.clientX, event.clientY);
+    };
+    // touchmove keeps firing while a finger scrolls the page, unlike pointer
+    // events, so the grains follow the finger during a swipe.
+    let touchStart = { x: 0, y: 0, time: 0 };
+    const onTouchStart = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (!touch) return;
+      pointer.active = false;
+      touchStart = { x: touch.clientX, y: touch.clientY, time: performance.now() };
+      moveTo(touch.clientX, touch.clientY);
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (touch) moveTo(touch.clientX, touch.clientY);
+    };
+    const onTouchEnd = (event: TouchEvent) => {
+      pointer.active = false;
+      const touch = event.changedTouches[0];
+      if (!touch) return;
+      const moved = Math.hypot(touch.clientX - touchStart.x, touch.clientY - touchStart.y);
+      if (moved < 10 && performance.now() - touchStart.time < 350) ripple(touch.clientX, touch.clientY);
     };
     let resizeTimer = 0;
     const onResize = () => {
@@ -233,8 +258,10 @@ const SandField = ({ visible = true, running: runningProp = true }: SandFieldPro
 
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerdown', onPointerDown, { passive: true });
-    window.addEventListener('pointerup', onPointerUp, { passive: true });
-    window.addEventListener('pointercancel', onPointerUp, { passive: true });
+    window.addEventListener('touchstart', onTouchStart, { passive: true });
+    window.addEventListener('touchmove', onTouchMove, { passive: true });
+    window.addEventListener('touchend', onTouchEnd, { passive: true });
+    window.addEventListener('touchcancel', onTouchEnd, { passive: true });
     document.documentElement.addEventListener('pointerleave', onPointerLeave);
     window.addEventListener('blur', onPointerLeave);
     window.addEventListener('resize', onResize);
@@ -246,8 +273,10 @@ const SandField = ({ visible = true, running: runningProp = true }: SandFieldPro
       controlRef.current = null;
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('pointerup', onPointerUp);
-      window.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('touchstart', onTouchStart);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('touchend', onTouchEnd);
+      window.removeEventListener('touchcancel', onTouchEnd);
       window.clearTimeout(resizeTimer);
       document.documentElement.removeEventListener('pointerleave', onPointerLeave);
       window.removeEventListener('blur', onPointerLeave);

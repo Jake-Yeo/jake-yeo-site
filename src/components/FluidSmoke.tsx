@@ -307,6 +307,12 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     if (!maybeGl || !maybeGl.getExtension('EXT_color_buffer_float')) return;
     const gl = maybeGl;
 
+    // One coordinate system for everything: the canvas's own CSS box. On iOS
+    // the visible height (innerHeight) changes with the toolbars while the
+    // fixed canvas (100vh) does not, so innerHeight would misalign hitboxes.
+    const viewW = () => canvas.clientWidth || window.innerWidth;
+    const viewH = () => canvas.clientHeight || window.innerHeight;
+
     // ---- Programs and geometry ----------------------------------------------
     const compile = (type: number, source: string) => {
       const shader = gl.createShader(type)!;
@@ -512,8 +518,8 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     const renderPageBand = () => {
       if (!collected) collectElements();
       const scale = QUALITY[quality].mask;
-      const viewWidth = window.innerWidth;
-      const viewHeight = window.innerHeight;
+      const viewWidth = viewW();
+      const viewHeight = viewH();
       bandHeight = viewHeight * 3;
       bandTop = window.scrollY - viewHeight;
       const width = Math.max(1, Math.round(viewWidth * scale));
@@ -592,12 +598,12 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
           ? new DOMRect(0, 0, 0, 0)
           : element.getBoundingClientRect()
       ));
-      const signature = rects.map((r) => `${r.left | 0},${r.top | 0},${r.width | 0},${r.height | 0}`).join(';') + `|${window.innerWidth}x${window.innerHeight}`;
+      const signature = rects.map((r) => `${r.left | 0},${r.top | 0},${r.width | 0},${r.height | 0}`).join(';') + `|${viewW()}x${viewH()}`;
       if (signature === fixedSignature) return;
       fixedSignature = signature;
       const scale = 0.25;
-      const width = Math.max(1, Math.round(window.innerWidth * scale));
-      const height = Math.max(1, Math.round(window.innerHeight * scale));
+      const width = Math.max(1, Math.round(viewW() * scale));
+      const height = Math.max(1, Math.round(viewH() * scale));
       if (fixedCanvas.width !== width || fixedCanvas.height !== height) {
         fixedCanvas.width = width;
         fixedCanvas.height = height;
@@ -614,14 +620,14 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     // ---- Sizing --------------------------------------------------------------
     const resizeCanvas = () => {
       const scale = QUALITY[quality].scale;
-      canvas.width = Math.max(1, Math.round(window.innerWidth * scale));
-      canvas.height = Math.max(1, Math.round(window.innerHeight * scale));
+      canvas.width = Math.max(1, Math.round(viewW() * scale));
+      canvas.height = Math.max(1, Math.round(viewH() * scale));
     };
 
     const initTargets = () => {
       disposeTargets();
       const sim = resolution(QUALITY[quality].sim);
-      const dyeRes = resolution(window.innerWidth < 760 ? Math.min(256, QUALITY[quality].dye) : QUALITY[quality].dye);
+      const dyeRes = resolution(viewW() < 760 ? Math.min(256, QUALITY[quality].dye) : QUALITY[quality].dye);
       // Dye keeps mipmaps so the display pass can read smooth local averages.
       dye = createDoubleFBO(dyeRes.w, dyeRes.h, gl.RGBA16F, gl.RGBA, gl.LINEAR, gl.LINEAR_MIPMAP_LINEAR);
       [dye.read, dye.write].forEach((target) => { gl.bindTexture(gl.TEXTURE_2D, target.texture); gl.generateMipmap(gl.TEXTURE_2D); });
@@ -781,7 +787,7 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       const u = use('display');
       gl.uniform1i(u.uTexture, bind(0, dye.read.texture));
       gl.generateMipmap(gl.TEXTURE_2D);
-      gl.uniform2f(u.haloStep, 6 / window.innerWidth, 6 / window.innerHeight);
+      gl.uniform2f(u.haloStep, 6 / viewW(), 6 / viewH());
       gl.uniform1f(u.highlight, HIGHLIGHT_STRENGTH);
       gl.uniform2f(u.dyeTexel, dye.texelX, dye.texelY);
       gl.uniform1i(u.uVelocity, bind(1, velocity.read.texture));
@@ -806,11 +812,10 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     const pointer = { x: 0, y: 0, dx: 0, dy: 0, moved: false, seen: false };
     let lastActivity = performance.now();
     const queue: Array<() => void> = [];
-    const toUv = (clientX: number, clientY: number) => [clientX / window.innerWidth, 1 - clientY / window.innerHeight] as const;
+    const toUv = (clientX: number, clientY: number) => [clientX / viewW(), 1 - clientY / viewH()] as const;
 
-    const onPointerMove = (event: PointerEvent) => {
-      if (!enabled) return;
-      const [x, y] = toUv(event.clientX, event.clientY);
+    const moveTo = (clientX: number, clientY: number) => {
+      const [x, y] = toUv(clientX, clientY);
       lastActivity = performance.now();
       if (!pointer.seen) {
         pointer.x = x;
@@ -829,9 +834,12 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       pointer.y = y;
       pointer.moved = true;
     };
-    const onPointerDown = (event: PointerEvent) => {
-      if (!enabled) return;
-      const [x, y] = toUv(event.clientX, event.clientY);
+    const onPointerMove = (event: PointerEvent) => {
+      if (!enabled || event.pointerType === 'touch') return;
+      moveTo(event.clientX, event.clientY);
+    };
+    const burst = (clientX: number, clientY: number) => {
+      const [x, y] = toUv(clientX, clientY);
       lastActivity = performance.now();
       queue.push(() => {
         for (let i = 0; i < 6; i += 1) {
@@ -840,8 +848,33 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
         }
       });
     };
-    const onPointerUp = (event: PointerEvent) => {
-      if (event.pointerType !== 'mouse') pointer.seen = false;
+    const onPointerDown = (event: PointerEvent) => {
+      // Touches start scrolls, so they only burst on a tap (see onTouchEnd).
+      if (!enabled || event.pointerType === 'touch') return;
+      burst(event.clientX, event.clientY);
+    };
+
+    // Touch: touchmove keeps firing while the finger scrolls the page (pointer
+    // events are cancelled once scrolling starts), so swiping stirs the smoke.
+    let touchStart = { x: 0, y: 0, time: 0 };
+    const onTouchStart = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (!enabled || !touch) return;
+      pointer.seen = false;
+      touchStart = { x: touch.clientX, y: touch.clientY, time: performance.now() };
+      moveTo(touch.clientX, touch.clientY);
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (!enabled || !touch) return;
+      moveTo(touch.clientX, touch.clientY);
+    };
+    const onTouchEnd = (event: TouchEvent) => {
+      const touch = event.changedTouches[0];
+      pointer.seen = false;
+      if (!enabled || !touch) return;
+      const moved = Math.hypot(touch.clientX - touchStart.x, touch.clientY - touchStart.y);
+      if (moved < 10 && performance.now() - touchStart.time < 350) burst(touch.clientX, touch.clientY);
     };
 
     let nextAmbient = performance.now() + 600;
@@ -895,7 +928,7 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
 
       // Obstacles: shift the band with the scroll; redraw only when needed.
       lastScrollY = scrollY;
-      const viewHeight = window.innerHeight;
+      const viewHeight = viewH();
       if (pageDirty || scrollY < bandTop + viewHeight * 0.25 || scrollY > bandTop + viewHeight * 1.75) renderPageBand();
       updateFixed();
       maskTransform.a = viewHeight / bandHeight;
@@ -904,6 +937,16 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       const target = dt > 0 ? ((scrolled / viewHeight) * velocity.height) / dt : 0;
       scrollVelocity.y += (Math.max(-900, Math.min(900, target)) - scrollVelocity.y) * 0.5;
 
+      // Scrolling stirs the water too: a wake of soft puffs pushed along with
+      // the content, so swipes, wheel and momentum scrolling all make smoke.
+      if (Math.abs(scrolled) > 1) {
+        const push = (scrolled / viewHeight) * SPLAT_FORCE * 0.9;
+        const amount = Math.min(Math.abs(scrolled) / viewHeight * 30, 0.9);
+        for (let i = 0; i < 2; i += 1) {
+          splat(0.12 + Math.random() * 0.76, 0.25 + Math.random() * 0.5, (Math.random() - 0.5) * Math.abs(push) * 0.3, push,
+            currentColor(Math.random() * 0.1, amount), 1.8);
+        }
+      }
       queue.splice(0).forEach((run) => run());
       if (pointer.moved) {
         // Dye scales with pointer speed: a slow drift leaves a wisp, a flick a plume.
@@ -990,15 +1033,16 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     document.fonts?.ready.then(onFontsLoaded).catch(() => undefined);
 
     let resizeTimer = 0;
-    let lastWidth = window.innerWidth;
-    let lastHeight = window.innerHeight;
+    let lastWidth = viewW();
+    let lastHeight = viewH();
     const onResize = () => {
       window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
-        // Ignore the small height changes mobile browsers make while scrolling.
-        if (window.innerWidth === lastWidth && Math.abs(window.innerHeight - lastHeight) < 160) return;
-        lastWidth = window.innerWidth;
-        lastHeight = window.innerHeight;
+        // The canvas box only changes on real resizes/rotations, not when
+        // mobile toolbars slide in and out.
+        if (viewW() === lastWidth && viewH() === lastHeight) return;
+        lastWidth = viewW();
+        lastHeight = viewH();
         resizeCanvas();
         initTargets();
         invalidate();
@@ -1022,8 +1066,10 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
 
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerdown', onPointerDown, { passive: true });
-    window.addEventListener('pointerup', onPointerUp, { passive: true });
-    window.addEventListener('pointercancel', onPointerUp, { passive: true });
+    window.addEventListener('touchstart', onTouchStart, { passive: true });
+    window.addEventListener('touchmove', onTouchMove, { passive: true });
+    window.addEventListener('touchend', onTouchEnd, { passive: true });
+    window.addEventListener('touchcancel', onTouchEnd, { passive: true });
     window.addEventListener('resize', onResize);
     document.addEventListener('visibilitychange', onVisibility);
     reducedMotion.addEventListener?.('change', onMotionChange);
@@ -1040,8 +1086,10 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       document.fonts?.removeEventListener?.('loadingdone', onFontsLoaded);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('pointerup', onPointerUp);
-      window.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('touchstart', onTouchStart);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('touchend', onTouchEnd);
+      window.removeEventListener('touchcancel', onTouchEnd);
       window.removeEventListener('resize', onResize);
       document.removeEventListener('visibilitychange', onVisibility);
       reducedMotion.removeEventListener?.('change', onMotionChange);
