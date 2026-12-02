@@ -2005,15 +2005,126 @@ body {
   background: transparent;
 }
 
-.sand-field {
+.sand-field,
+.fluid-smoke {
   position: fixed;
   z-index: -1;
   inset: 0;
   display: block;
+  width: 100vw;
+  height: 100vh;
   pointer-events: none;
 }
 
-/* Soft vignette above the sand, below content. */
+/* Crossfade between backgrounds (keep in sync with CROSSFADE_MS). */
+.sand-field,
+.fluid-smoke {
+  transition: opacity 900ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.sand-field.is-hidden,
+.fluid-smoke.is-hidden {
+  opacity: 0;
+}
+
+.hero__hint--sand,
+html[data-background='ripples'] .hero__hint--smoke,
+html[data-background='off'] .hero__hint {
+  display: none;
+}
+
+html[data-background='ripples'] .hero__hint--sand {
+  display: inline;
+}
+
+/* The hint sits just above the background switch. */
+/* Background switch: one small round button, bottom-right. */
+.bg-toggle {
+  position: fixed;
+  z-index: 90;
+  right: max(14px, env(safe-area-inset-right));
+  bottom: max(14px, env(safe-area-inset-bottom));
+  display: grid;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: rgba(22, 18, 16, 0.78);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.35);
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.75;
+  transition: opacity 200ms ease, color 200ms ease, border-color 200ms ease, transform 200ms ease;
+}
+
+.bg-toggle:hover,
+.bg-toggle:focus-visible {
+  border-color: var(--border-strong);
+  color: var(--amber);
+  opacity: 1;
+  transform: scale(1.06);
+}
+
+.bg-toggle svg {
+  grid-area: 1 / 1;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-width: 1.8;
+  opacity: 0;
+  transform: rotate(-90deg) scale(0.6);
+  transition: opacity 350ms ease, transform 450ms cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+
+.bg-toggle svg.is-current {
+  opacity: 1;
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bg-toggle {
+    display: none;
+  }
+}
+
+/* Performance: the background animates every frame, so blurring it behind
+   every glass surface forces a full re-blur per frame. Use opaque-ish
+   surfaces instead of backdrop blur. */
+:root {
+  --surface: rgba(24, 20, 17, 0.62);
+}
+
+.card,
+.site-rail,
+.btn-ghost,
+.hero__scroll,
+.hero__portrait-notes p,
+.project__cover-hint,
+.story-subnav,
+.nav__mobilebar,
+.nav__mobile {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.site-rail {
+  background: linear-gradient(180deg, rgba(22, 18, 16, 0.72), rgba(18, 15, 13, 0.66));
+}
+
+.hero__portrait-notes p {
+  background: rgba(30, 25, 21, 0.62);
+}
+
+.story-subnav,
+.nav__mobilebar {
+  background: rgba(20, 17, 16, 0.92);
+}
+
+/* Soft vignette above the background, below content. */
 body::after {
   position: fixed;
   z-index: -1;
@@ -2067,9 +2178,6 @@ body::after {
 }
 
 /* Navigation rail */
-.site-rail {
-  background: linear-gradient(180deg, rgba(24, 20, 17, 0.72), rgba(20, 17, 15, 0.6));
-}
 
 .nav__logo-mark {
   box-shadow: 0 0 22px rgba(227, 179, 65, 0.14);
@@ -2169,8 +2277,8 @@ body::after {
 
 .hero__hint {
   position: absolute;
-  right: clamp(20px, 4vw, 48px);
-  bottom: 38px;
+  right: 62px; /* sits beside the background switch */
+  bottom: 24px;
   margin: 0;
   color: rgba(167, 158, 144, 0.7);
   font-family: var(--font-mono);
@@ -2181,6 +2289,10 @@ body::after {
 
 .hero__hint span {
   color: var(--amber);
+}
+
+.hero__hint > span {
+  color: inherit;
 }
 
 @media (hover: none), (max-width: 980px) {

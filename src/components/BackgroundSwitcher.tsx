@@ -1,0 +1,78 @@
+import { useEffect, useRef, useState } from 'react';
+import FluidSmoke from './FluidSmoke';
+import SandField from './SandField';
+
+type Background = 'smoke' | 'ripples' | 'off';
+
+const ORDER: Background[] = ['smoke', 'ripples', 'off'];
+const LABELS: Record<Background, string> = { smoke: 'Smoke', ripples: 'Ripples', off: 'Off' };
+const STORAGE_KEY = 'jy-background';
+const CROSSFADE_MS = 900; // keep in sync with the opacity transition in index.css
+
+const loadBackground = (): Background => {
+  try {
+    const stored = window.localStorage.getItem(STORAGE_KEY);
+    if (stored === 'sand') return 'ripples';
+    return stored === 'ripples' || stored === 'off' ? stored : 'smoke';
+  } catch {
+    return 'smoke';
+  }
+};
+
+const icons: Record<Background, JSX.Element> = {
+  smoke: <path d="M4 14c2.5 0 2.5-3 5-3s2.5 3 5 3 2.5-3 5-3M4 8c2.5 0 2.5-3 5-3s2.5 3 5 3 2.5-3 5-3M6 19.5c2 0 2-2 4-2s2 2 4 2" />,
+  ripples: <><circle cx="12" cy="12" r="2" /><circle cx="12" cy="12" r="5.5" /><circle cx="12" cy="12" r="9" opacity="0.55" /></>,
+  off: <><circle cx="12" cy="12" r="8" /><path d="m6.5 17.5 11-11" /></>,
+};
+
+/**
+ * Renders both interactive backgrounds and crossfades between them. During a
+ * switch both run so the fade is seamless; afterwards hidden ones pause.
+ * The control is a single small round button that cycles Smoke → Ripples → Off.
+ */
+const BackgroundSwitcher = () => {
+  const [background, setBackground] = useState<Background>(loadBackground);
+  const [running, setRunning] = useState({ smoke: background === 'smoke', ripples: background === 'ripples' });
+  const previous = useRef<Background>(background);
+
+  useEffect(() => {
+    document.documentElement.dataset.background = background;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, background);
+    } catch {
+      // Storage can be unavailable (private mode); the choice just won't persist.
+    }
+    const from = previous.current;
+    previous.current = background;
+    if (from === background) return undefined;
+    // Keep the outgoing effect animating while it fades out.
+    setRunning({ smoke: background === 'smoke' || from === 'smoke', ripples: background === 'ripples' || from === 'ripples' });
+    const timer = window.setTimeout(() => {
+      setRunning({ smoke: background === 'smoke', ripples: background === 'ripples' });
+    }, CROSSFADE_MS + 100);
+    return () => window.clearTimeout(timer);
+  }, [background]);
+
+  const next = ORDER[(ORDER.indexOf(background) + 1) % ORDER.length];
+
+  return (
+    <>
+      <FluidSmoke visible={background === 'smoke'} running={running.smoke} />
+      <SandField visible={background === 'ripples'} running={running.ripples} />
+      <button
+        type="button"
+        className="bg-toggle"
+        data-active={background}
+        aria-label={`Background: ${LABELS[background]}. Switch to ${LABELS[next]}`}
+        title={`Background: ${LABELS[background]} (click for ${LABELS[next]})`}
+        onClick={() => setBackground(next)}
+      >
+        {ORDER.map((mode) => (
+          <svg key={mode} viewBox="0 0 24 24" aria-hidden="true" className={mode === background ? 'is-current' : ''}>{icons[mode]}</svg>
+        ))}
+      </button>
+    </>
+  );
+};
+
+export default BackgroundSwitcher;

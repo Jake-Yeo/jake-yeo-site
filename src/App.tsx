@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom';
-import SandField from './components/SandField';
+import BackgroundSwitcher from './components/BackgroundSwitcher';
 import SiteHeader from './components/SiteHeader';
 import { getExperienceBySlug } from './experience';
 import useCardSpotlight from './hooks/useCardSpotlight';
@@ -182,7 +182,7 @@ function App() {
 
   return (
     <BrowserRouter>
-      <SandField />
+      <BackgroundSwitcher />
       <Routes>
         <Route path="/" element={<HomePage />} />
         <Route path="/experience" element={<Navigate to="/#experience" replace />} />

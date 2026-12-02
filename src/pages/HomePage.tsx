@@ -122,7 +122,7 @@ const HomePage = () => {
             </div>
           </div>
           <a className="hero__scroll" href="#experience" aria-label="Jump to experience">↓</a>
-          <p className="hero__hint" aria-hidden="true">Move your cursor through the sand · <span>click</span> to ripple</p>
+          <p className="hero__hint" aria-hidden="true"><span className="hero__hint--smoke">Move your cursor to stir the smoke · <span>click</span> for a burst</span><span className="hero__hint--sand">Move your cursor through the sand · <span>click</span> to ripple</span></p>
         </section>
 
         <section className="section" id="experience" aria-labelledby="experience-title">

@@ -155,6 +155,20 @@ describe('portfolio routes and interactions', () => {
     expect(screen.getByRole('main')).toHaveFocus();
   });
 
+  it('cycles the background between smoke, ripples and off and remembers the choice', () => {
+    window.localStorage.removeItem('jy-background');
+    renderAt('/');
+    const toggle = screen.getByRole('button', { name: /^background: smoke/i });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAccessibleName(/^background: ripples/i);
+    expect(document.documentElement.dataset.background).toBe('ripples');
+    expect(window.localStorage.getItem('jy-background')).toBe('ripples');
+    fireEvent.click(toggle);
+    expect(document.documentElement.dataset.background).toBe('off');
+    fireEvent.click(toggle);
+    expect(document.documentElement.dataset.background).toBe('smoke');
+  });
+
   it('redirects the experience index to the home experience anchor', async () => {
     renderAt('/experience');
     await waitFor(() => {

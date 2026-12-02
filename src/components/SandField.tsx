@@ -22,8 +22,17 @@ const RIPPLE_SPEED = 0.55; // px per ms
 const RIPPLE_LIFE = 1400; // ms
 const ALPHA_BUCKETS = 10;
 
-const SandField = () => {
+type SandFieldProps = { visible?: boolean; running?: boolean };
+
+const SandField = ({ visible = true, running: runningProp = true }: SandFieldProps) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const runningRef = useRef(runningProp);
+  const controlRef = useRef<{ setRunning: (value: boolean) => void } | null>(null);
+
+  useEffect(() => {
+    runningRef.current = runningProp;
+    controlRef.current?.setRunning(runningProp);
+  }, [runningProp]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -159,8 +168,9 @@ const SandField = () => {
       frame = window.requestAnimationFrame(loop);
     };
 
+    let enabled = runningRef.current;
     const start = () => {
-      if (running || reducedMotion.matches || document.hidden) return;
+      if (running || !enabled || reducedMotion.matches || document.hidden) return;
       running = true;
       frame = window.requestAnimationFrame(loop);
     };
@@ -208,9 +218,18 @@ const SandField = () => {
     const onVisibility = () => (document.hidden ? stop() : start());
     const onMotionChange = () => (reducedMotion.matches ? renderStatic() : start());
 
+    controlRef.current = {
+      setRunning: (value: boolean) => {
+        enabled = value;
+        if (value) start();
+        else stop();
+      },
+    };
+
     build();
     if (reducedMotion.matches) renderStatic();
-    else start();
+    else if (enabled) start();
+    else draw(0);
 
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerdown', onPointerDown, { passive: true });
@@ -224,6 +243,7 @@ const SandField = () => {
 
     return () => {
       stop();
+      controlRef.current = null;
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointerup', onPointerUp);
@@ -237,7 +257,7 @@ const SandField = () => {
     };
   }, []);
 
-  return <canvas ref={canvasRef} className="sand-field" aria-hidden="true" />;
+  return <canvas ref={canvasRef} className={`sand-field ${visible ? '' : 'is-hidden'}`} aria-hidden="true" />;
 };
 
 export default SandField;
