@@ -79,12 +79,16 @@ out vec4 fragColor;
 // uFixed: viewport-space fixed/sticky panels (do not move with scroll).
 const obstacleFns = `
 uniform sampler2D uObstacle; uniform sampler2D uFixed; uniform vec2 maskTransform; uniform vec2 scrollVelocity;
-float fixedAt(vec2 uv) { return textureLod(uFixed, uv, 0.0).r; }
+// Masks are uploaded unflipped (row 0 = top of the page), and flipped here:
+// Safari can ignore UNPACK_FLIP_Y_WEBGL for canvas uploads, which mirrored
+// every hitbox on iOS.
+vec2 fixedUv(vec2 uv) { return vec2(uv.x, 1.0 - uv.y); }
+float fixedAt(vec2 uv) { return textureLod(uFixed, fixedUv(uv), 0.0).r; }
 vec2 pageUv(vec2 uv) { return vec2(uv.x, uv.y * maskTransform.x + maskTransform.y); }
 float obstacle(vec2 uv) { return max(textureLod(uObstacle, pageUv(uv), 0.0).r, fixedAt(uv)); }
 // Blurred obstacle field from the masks' mipmaps: smooth, alias-free halos.
 float obstacleSoft(vec2 uv, float lod) {
-  return max(textureLod(uObstacle, pageUv(uv), lod).r, textureLod(uFixed, uv, max(lod - 1.0, 0.0)).r);
+  return max(textureLod(uObstacle, pageUv(uv), lod).r, textureLod(uFixed, fixedUv(uv), max(lod - 1.0, 0.0)).r);
 }
 float solid(vec2 uv) { return step(0.5, obstacle(uv)); }
 vec2 solidVelocity(vec2 uv) { return fixedAt(uv) > 0.5 ? vec2(0.0) : scrollVelocity; }
@@ -304,7 +308,8 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     } catch {
       maybeGl = null;
     }
-    if (!maybeGl || !maybeGl.getExtension('EXT_color_buffer_float')) return;
+    // Half-float render targets: some iOS devices expose only the half-float extension.
+    if (!maybeGl || !(maybeGl.getExtension('EXT_color_buffer_float') || maybeGl.getExtension('EXT_color_buffer_half_float'))) return;
     const gl = maybeGl;
 
     // One coordinate system for everything: the canvas's own CSS box. On iOS
@@ -398,13 +403,15 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     const uploadMask = (texture: WebGLTexture, source: HTMLCanvasElement) => {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
       gl.generateMipmap(gl.TEXTURE_2D);
     };
 
-    let quality = 0;
+    // Phones and tablets start one tier lighter.
+    const touchDevice = window.matchMedia('(hover: none), (pointer: coarse)').matches;
+    let quality = touchDevice ? 1 : 0;
     let dye: DoubleFBO;
     let velocity: DoubleFBO;
     let divergence: FBO;
@@ -931,8 +938,9 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       const viewHeight = viewH();
       if (pageDirty || scrollY < bandTop + viewHeight * 0.25 || scrollY > bandTop + viewHeight * 1.75) renderPageBand();
       updateFixed();
-      maskTransform.a = viewHeight / bandHeight;
-      maskTransform.b = 1 - (scrollY - bandTop + viewHeight) / bandHeight;
+      // Map screen uv.y (1 = top) to the unflipped band texture (0 = band top).
+      maskTransform.a = -viewHeight / bandHeight;
+      maskTransform.b = (scrollY - bandTop + viewHeight) / bandHeight;
       // Scrolling moves the solids through the smoke, so they push it along.
       const target = dt > 0 ? ((scrolled / viewHeight) * velocity.height) / dt : 0;
       scrollVelocity.y += (Math.max(-900, Math.min(900, target)) - scrollVelocity.y) * 0.5;

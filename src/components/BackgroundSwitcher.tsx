@@ -10,13 +10,15 @@ const STORAGE_KEY = 'jy-background';
 const CROSSFADE_MS = 900; // keep in sync with the opacity transition in index.css
 
 const loadBackground = (): Background => {
+  let stored: string | null = null;
   try {
-    const stored = window.localStorage.getItem(STORAGE_KEY);
-    if (stored === 'sand') return 'ripples';
-    return stored === 'ripples' || stored === 'off' ? stored : 'smoke';
+    stored = window.localStorage.getItem(STORAGE_KEY);
   } catch {
-    return 'smoke';
+    stored = null;
   }
+  if (stored === 'off') return 'off';
+  if (stored === 'ripples' || stored === 'sand') return 'ripples';
+  return 'smoke';
 };
 
 const icons: Record<Background, JSX.Element> = {
@@ -31,6 +33,7 @@ const icons: Record<Background, JSX.Element> = {
  * The control is a single small round button that cycles Smoke → Ripples → Off.
  */
 const BackgroundSwitcher = () => {
+  const order = ORDER;
   const [background, setBackground] = useState<Background>(loadBackground);
   const [running, setRunning] = useState({ smoke: background === 'smoke', ripples: background === 'ripples' });
   const previous = useRef<Background>(background);
@@ -53,7 +56,7 @@ const BackgroundSwitcher = () => {
     return () => window.clearTimeout(timer);
   }, [background]);
 
-  const next = ORDER[(ORDER.indexOf(background) + 1) % ORDER.length];
+  const next = order[(order.indexOf(background) + 1) % order.length];
 
   return (
     <>
@@ -67,7 +70,7 @@ const BackgroundSwitcher = () => {
         title={`Background: ${LABELS[background]} (click for ${LABELS[next]})`}
         onClick={() => setBackground(next)}
       >
-        {ORDER.map((mode) => (
+        {order.map((mode) => (
           <svg key={mode} viewBox="0 0 24 24" aria-hidden="true" className={mode === background ? 'is-current' : ''}>{icons[mode]}</svg>
         ))}
       </button>
