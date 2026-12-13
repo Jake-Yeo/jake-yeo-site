@@ -1,3 +1,5 @@
+import '@fontsource-variable/geist';
+import '@fontsource-variable/geist-mono';
 import ReactDOM from 'react-dom/client';
 import './index.css';
 import App from './App';

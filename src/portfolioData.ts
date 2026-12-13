@@ -108,3 +108,6 @@ export const skillGroups = [
     skills: ['AWS', 'PostgreSQL', 'MongoDB', 'Firebase', 'Docker', 'FFmpeg', 'Git', 'GitHub', 'Auth0', 'Figma'],
   },
 ] as const;
+
+export const projectId = (project: PortfolioProject) =>
+  project.name.toLowerCase().replace(/é/g, 'e').replace(/ /g, '-');

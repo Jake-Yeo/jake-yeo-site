@@ -33,34 +33,41 @@ const expectReferencePhrasesAbsent = () => {
 };
 
 describe('portfolio routes and interactions', () => {
-  it('opens with Jake’s name, portrait-first composition, and direct hero copy', () => {
+  it('opens with Jake’s name, local time, and direct hero copy', () => {
     const { container } = renderAt('/');
     expect(screen.getByRole('main')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Jake Yeo', level: 1 })).toBeInTheDocument();
     expect(screen.getByText(/i study computer science at ubc/i)).toBeInTheDocument();
 
-    const heroInner = container.querySelector('.hero__inner');
-    const heroVisual = container.querySelector('.hero__visual');
-    const heroCopy = container.querySelector('.hero__copy');
-    expect(heroInner && heroVisual && heroCopy).toBeTruthy();
-    const heroChildren = Array.from(heroInner?.children || []);
-    expect(heroChildren.indexOf(heroVisual as Element)).toBeLessThan(heroChildren.indexOf(heroCopy as Element));
-
-    const actions = container.querySelector('.hero__actions');
-    const status = container.querySelector('.hero__status');
-    expect(status).toHaveTextContent(/^software developer$/i);
-    expect(actions && status && actions.compareDocumentPosition(status) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const hero = container.querySelector('.hero')!;
+    // The fluid reads text nodes even when CSS clips them inside the dot.
+    expect(hero.querySelector('.hero__period')).toBeEmptyDOMElement();
+    expect(hero).toHaveTextContent('Software developer building useful systems end to end.');
+    expect(hero).toHaveTextContent('Vancouver, BC');
+    expect(hero.querySelector('time')).toHaveAttribute('datetime');
+    expect(hero.querySelector('[href="mailto:jakeyeozh@gmail.com"]')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /recent role/i })).toHaveAttribute('href', '/experience/ubc-faculty-of-medicine');
+    expect(screen.getByRole('link', { name: /nwhacks 2025/i })).toHaveAttribute('href', '#sum-up-sundae');
     expect(screen.getByRole('link', { name: /view experience/i })).toHaveAttribute('href', '#experience');
     expect(screen.getByRole('link', { name: /browse projects/i })).toHaveAttribute('href', '#projects');
     expectReferencePhrasesAbsent();
   });
 
-  it('uses a desktop rail, row-based work sections, and education after projects', () => {
+  it('links the main sections, both case studies and each project', () => {
     const { container } = renderAt('/');
-    expect(container.querySelector('.site-rail')).toBeInTheDocument();
+    const primary = screen.getByRole('navigation', { name: 'Primary navigation' });
+    const primaryLinks = within(primary).getAllByRole('link');
+    expect(primaryLinks.map(a => a.getAttribute('href'))).toEqual(['/#about', '/#experience', '/#projects', '/#skills', '/#education']);
+    const index = screen.getByRole('navigation', { name: 'Project index' });
+    const projectsLinks = within(index).getAllByRole('link');
+    expect(projectsLinks).toHaveLength(6);
+    projectsLinks.forEach(link => {
+      const target = document.getElementById(link.getAttribute('href')!.slice(1));
+      expect(target?.querySelector('h3')).toHaveTextContent(link.textContent!);
+    });
     const caseStudies = screen.getByLabelText(/experience case studies/i);
-    const caseStudyLinks = within(caseStudies).getAllByRole('link');
+    const caseStudyLinks = within(caseStudies).getAllByRole('link', { name: /read case study/i });
     expect(caseStudyLinks).toHaveLength(2);
     expect(caseStudyLinks[0]).toHaveAttribute('href', '/experience/ubc-faculty-of-medicine');
     expect(caseStudyLinks[1]).toHaveAttribute('href', '/experience/invoke-media');
@@ -119,7 +126,7 @@ describe('portfolio routes and interactions', () => {
     skillChips.forEach((chip) => {
       expect(chip.querySelector('.tech-logo')).toBeInTheDocument();
     });
-    const portrait = container.querySelector('.hero__portrait');
+    const portrait = screen.getByRole('img', { name: 'Portrait of Jake Yeo' });
     expect(portrait).toBeInTheDocument();
     expect(portrait).toHaveAttribute('src', '/pics/jakePhotoWithBg.JPG');
   });
@@ -153,6 +160,53 @@ describe('portfolio routes and interactions', () => {
     expect(within(mobile).getByRole('link', { name: /^invoke media$/i })).toHaveAttribute('href', '/experience/invoke-media');
     fireEvent.click(screen.getByRole('link', { name: /skip to main content/i }));
     expect(screen.getByRole('main')).toHaveFocus();
+  });
+
+  it('swipes through screenshots and wraps without interfering with vertical gestures', () => {
+    renderAt('/');
+    fireEvent.click(screen.getByRole('button', { name: /browse sandscript images/i }));
+    const dialog = screen.getByRole('dialog');
+    const stage = within(dialog).getByRole('img', { name: /sandscript screenshot/i });
+    const swipe = (x: number, y: number) => {
+      fireEvent.touchStart(stage, { touches: [{ clientX: 150, clientY: 150 }] });
+      fireEvent.touchEnd(stage, { changedTouches: [{ clientX: x, clientY: y }] });
+    };
+    swipe(60, 280);
+    expect(stage).toHaveAccessibleName(/1 of 4/);
+    swipe(270, 150);
+    expect(stage).toHaveAccessibleName(/4 of 4/);
+    swipe(40, 150);
+    expect(stage).toHaveAccessibleName(/1 of 4/);
+  });
+
+  it('searches technologies and opens a matching case study with the keyboard', () => {
+    const showModal = jest.fn(function(this: HTMLDialogElement) { this.open = true; });
+    const close = jest.fn(function(this: HTMLDialogElement) { this.open = false; });
+    renderAt('/');
+    const dialog = document.querySelector('dialog')!;
+    Object.assign(dialog, { showModal, close });
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(showModal).toHaveBeenCalled();
+    const field = within(dialog).getByRole('combobox');
+    fireEvent.change(field, { target: { value: 'zen cafe' } });
+    expect(within(dialog).getByRole('option')).toHaveTextContent('Zen Café');
+    fireEvent.change(field, { target: { value: 'multipart' } });
+    expect(within(dialog).getByRole('option')).toHaveTextContent('Invoke Media');
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(close).toHaveBeenCalled();
+    expect(window.location.pathname).toBe('/experience/invoke-media');
+  });
+
+  it('allocates only the selected background on load and skips both canvases when off', () => {
+    for (const mode of ['off', 'ripples', 'smoke']) {
+      window.localStorage.setItem('jy-background', mode);
+      const { container, unmount } = renderAt('/');
+      expect(container.querySelectorAll('canvas')).toHaveLength(mode === 'off' ? 0 : 1);
+      if (mode === 'smoke') expect(container.querySelector('.fluid-smoke')).toBeInTheDocument();
+      if (mode === 'ripples') expect(container.querySelector('.sand-field')).toBeInTheDocument();
+      unmount();
+    }
+    window.localStorage.removeItem('jy-background');
   });
 
   it('cycles the background between smoke, ripples and off and remembers the choice', () => {

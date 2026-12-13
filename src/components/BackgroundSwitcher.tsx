@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import FluidSmoke from './FluidSmoke';
 import SandField from './SandField';
 
@@ -27,13 +27,13 @@ const icons: Record<Background, JSX.Element> = {
   off: <><circle cx="12" cy="12" r="8" /><path d="m6.5 17.5 11-11" /></>,
 };
 
+const Controls = createContext<{ background: Background; setBackground: (value: Background) => void } | null>(null);
+
 /**
- * Renders both interactive backgrounds and crossfades between them. During a
- * switch both run so the fade is seamless; afterwards hidden ones pause.
- * The control is a single small round button that cycles Smoke → Ripples → Off.
+ * Only mount the selected canvas. During a crossfade the outgoing background
+ * stays mounted until its opacity transition finishes, then frees its buffers.
  */
-const BackgroundSwitcher = () => {
-  const order = ORDER;
+const BackgroundSwitcher = ({ children }: { children: React.ReactNode }) => {
   const [background, setBackground] = useState<Background>(loadBackground);
   const [running, setRunning] = useState({ smoke: background === 'smoke', ripples: background === 'ripples' });
   const previous = useRef<Background>(background);
@@ -56,25 +56,38 @@ const BackgroundSwitcher = () => {
     return () => window.clearTimeout(timer);
   }, [background]);
 
-  const next = order[(order.indexOf(background) + 1) % order.length];
-
   return (
     <>
-      <FluidSmoke visible={background === 'smoke'} running={running.smoke} />
-      <SandField visible={background === 'ripples'} running={running.ripples} />
-      <button
-        type="button"
-        className="bg-toggle"
-        data-active={background}
-        aria-label={`Background: ${LABELS[background]}. Switch to ${LABELS[next]}`}
-        title={`Background: ${LABELS[background]} (click for ${LABELS[next]})`}
-        onClick={() => setBackground(next)}
-      >
-        {order.map((mode) => (
-          <svg key={mode} viewBox="0 0 24 24" aria-hidden="true" className={mode === background ? 'is-current' : ''}>{icons[mode]}</svg>
-        ))}
-      </button>
+      {running.smoke && <FluidSmoke visible={background === 'smoke'} />}
+      {running.ripples && <SandField visible={background === 'ripples'} />}
+      <Controls.Provider value={{ background, setBackground }}>{children}</Controls.Provider>
     </>
+  );
+};
+
+export const BackgroundToggle = () => {
+  const controls = useContext(Controls);
+  if (!controls) return null;
+  const { background, setBackground } = controls;
+  const next = ORDER[(ORDER.indexOf(background) + 1) % ORDER.length];
+  return (
+    <button
+      type="button"
+      className="bg-toggle"
+      data-active={background}
+      aria-label={`Background: ${LABELS[background]}. Switch to ${LABELS[next]}`}
+      onClick={() => setBackground(next)}
+    >
+      {ORDER.map((mode) => (
+        <svg key={mode} viewBox="0 0 24 24" aria-hidden="true" className={mode === background ? 'is-current' : ''}>{icons[mode]}</svg>
+      ))}
+      <span className="bg-toggle__tip" aria-hidden="true">
+        {background === 'smoke' && 'Move to stir the ribbons. Click to start a swirl.'}
+        {background === 'ripples' && 'Move through the sand. Click anywhere for a ripple.'}
+        {background === 'off' && 'Background effects off.'}
+        <strong>{next === 'off' ? 'Turn off effects' : 'Switch to ' + LABELS[next]}</strong>
+      </span>
+    </button>
   );
 };
 

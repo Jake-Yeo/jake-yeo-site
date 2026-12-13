@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom';
 import BackgroundSwitcher from './components/BackgroundSwitcher';
 import SiteHeader from './components/SiteHeader';
@@ -6,15 +6,34 @@ import { getExperienceBySlug } from './experience';
 import useCardSpotlight from './hooks/useCardSpotlight';
 import HomePage, { Footer } from './pages/HomePage';
 
-const RouteEffects = ({ title }: { title: string }) => {
+// Scroll after React renders the destination. Direct and cross-page links
+// should land immediately, even when they point deep into a case study.
+const PageNavigation = () => {
   const location = useLocation();
+  const previousPath = useRef('');
 
-  useEffect(() => {
-    document.title = title;
-    window.scrollTo(0, 0);
-    document.querySelector<HTMLElement>('main h1')?.focus();
-  }, [location.pathname, title]);
+  useLayoutEffect(() => {
+    const samePage = previousPath.current === location.pathname;
+    previousPath.current = location.pathname;
+    const target = document.getElementById(location.hash.slice(1));
+    const root = document.documentElement;
+    const behavior = root.style.scrollBehavior;
+    if (!samePage) root.style.scrollBehavior = 'auto';
+    if (target) {
+      target.scrollIntoView?.({ block: 'start' });
+      if (!target.matches('a, button, [tabindex]')) target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+    } else if (!location.hash) {
+      window.scrollTo(0, 0);
+      document.querySelector<HTMLElement>('main h1')?.focus({ preventScroll: true });
+    }
+    if (!samePage) root.style.scrollBehavior = behavior;
+  }, [location]);
+  return null;
+};
 
+const PageTitle = ({ title }: { title: string }) => {
+  useEffect(() => { document.title = title; }, [title]);
   return null;
 };
 
@@ -38,7 +57,7 @@ const ExperienceDetailPage = () => {
 
   return (
     <div className="story-page">
-      <RouteEffects title={`${experience.role} at ${experience.company} — Jake Yeo`} />
+      <PageTitle title={`${experience.role} at ${experience.company} — Jake Yeo`} />
       <a className="skip-link" href="#main" onClick={() => document.getElementById('main')?.focus()}>
         Skip to main content
       </a>
@@ -163,7 +182,7 @@ const UnknownRoutePage = ({ experienceRoute = false }: { experienceRoute?: boole
 
   return (
     <div>
-      <RouteEffects title={title} />
+      <PageTitle title={title} />
       <SiteHeader />
       <main id="main" className="not-found container">
         <div className="not-found__card card">
@@ -182,13 +201,15 @@ function App() {
 
   return (
     <BrowserRouter>
-      <BackgroundSwitcher />
-      <Routes>
-        <Route path="/" element={<HomePage />} />
-        <Route path="/experience" element={<Navigate to="/#experience" replace />} />
-        <Route path="/experience/:slug" element={<ExperienceDetailPage />} />
-        <Route path="*" element={<UnknownRoutePage />} />
-      </Routes>
+      <BackgroundSwitcher>
+        <PageNavigation />
+        <Routes>
+          <Route path="/" element={<HomePage />} />
+          <Route path="/experience" element={<Navigate to="/#experience" replace />} />
+          <Route path="/experience/:slug" element={<ExperienceDetailPage />} />
+          <Route path="*" element={<UnknownRoutePage />} />
+        </Routes>
+      </BackgroundSwitcher>
     </BrowserRouter>
   );
 }

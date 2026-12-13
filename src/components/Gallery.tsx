@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Icon } from './Icon';
 
 type GalleryProps = {
   project: string;
@@ -12,6 +13,7 @@ const Gallery = ({ project, images, initialIndex = 0, onClose, returnFocusTo }: 
   const [index, setIndex] = useState(initialIndex);
   const galleryRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const touch = useRef<{ x: number; y: number } | null>(null);
   const previous = () => setIndex((value) => (value - 1 + images.length) % images.length);
   const next = () => setIndex((value) => (value + 1) % images.length);
 
@@ -69,14 +71,30 @@ const Gallery = ({ project, images, initialIndex = 0, onClose, returnFocusTo }: 
         <header className="gallery__header">
           <div>
             <h2 className="gallery__title" id="gallery-title">{project}</h2>
-            <p className="gallery__counter">{index + 1} / {images.length}</p>
+            <p className="gallery__counter" aria-live="polite">{index + 1} / {images.length}</p>
           </div>
-          <button ref={closeRef} type="button" className="gallery__icon-btn" onClick={onClose} aria-label="Close image viewer">×</button>
+          <button ref={closeRef} type="button" className="gallery__icon-btn" onClick={onClose} aria-label="Close image viewer"><Icon name="close" /></button>
         </header>
-        <div className="gallery__stage">
-          {images.length > 1 && <button type="button" className="gallery__nav gallery__nav--prev" onClick={previous} aria-label="Previous image">‹</button>}
+        <div className="gallery__stage"
+          onTouchStart={event => {
+            const point = event.touches[0];
+            touch.current = event.touches.length === 1 ? { x: point.clientX, y: point.clientY } : null;
+          }}
+          onTouchEnd={event => {
+            const point = event.changedTouches[0];
+            if (!touch.current || !point) return;
+            const dx = point.clientX - touch.current.x;
+            const dy = point.clientY - touch.current.y;
+            touch.current = null;
+            if (Math.abs(dx) > Math.max(48, Math.abs(dy))) {
+              if (dx < 0) next();
+              else previous();
+            }
+          }}
+        >
+          {images.length > 1 && <button type="button" className="gallery__nav gallery__nav--prev" onClick={previous} aria-label="Previous image"><Icon name="left" /></button>}
           <img className="gallery__image" src={images[index]} alt={`${project} screenshot ${index + 1} of ${images.length}`} />
-          {images.length > 1 && <button type="button" className="gallery__nav gallery__nav--next" onClick={next} aria-label="Next image">›</button>}
+          {images.length > 1 && <button type="button" className="gallery__nav gallery__nav--next" onClick={next} aria-label="Next image"><Icon name="arrow" /></button>}
         </div>
         <div className="gallery__thumbs" aria-label={`${project} image selection`}>
           {images.map((image, imageIndex) => (

@@ -1,57 +1,56 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useReducer, useRef } from 'react';
+import { flowShader } from './flowShader';
 
 /**
  * Full-viewport WebGL2 fluid simulation (stable fluids) behind the page.
  *
- * - The pointer stirs coloured smoke whose hue slowly cycles; clicks burst.
+ * - The pointer and taps impart momentum to the velocity grid. The solver
+ *   transports blue-violet dye through that flow. The display pass reads
+ *   only the resulting dye and the masks that protect text contrast.
  * - Everything on the page is solid: glass panels, images, buttons and pills
  *   as rounded shapes, text glyph by glyph, icons by their SVG paths. Smoke
- *   flows around them, and glows softly into them like frosted glass.
+ *   flows around the contours of the type and controls.
  * - Scrolling moves the solids through the smoke, pushing it along.
  *
  * Performance notes:
- * - Obstacles are rasterised once into a "page band" texture (three viewports
- *   tall, in document space); scrolling only shifts a uniform. The band is
- *   redrawn when you scroll out of it or the DOM/layout changes.
- * - Fixed/sticky panels (rail, menus, sticky sub-nav) live in a small separate
- *   viewport-space texture, re-uploaded only when their boxes change.
- * - The sim renders at a fraction of screen resolution, caps at ~60fps on
- *   high-refresh screens, drops to ~30fps when idle, pauses in hidden tabs,
- *   and steps quality down automatically if frames run slow.
+ * - Interpolate cached ribbon sources. During scroll, solve pressure less
+ *   often than dye transport. Once input stops, let the wake decay under
+ *   drag at full animation speed before going idle.
+ * - Keep a document-space mask for text and a viewport mask for sticky UI.
+ *   Scrolling changes their alignment without re-rasterising the document.
+ * - Budget for both the simulation and the browser's full-size composite.
+ *   At rest, only animate the intro in the focused window.
  *
  * Skips itself without WebGL2 float targets, under prefers-reduced-motion,
  * and in test environments.
  */
 
+// Per-pass budgets also bound the work on ultrawide and high-DPI displays.
 const QUALITY = [
-  { sim: 128, dye: 640, scale: 1, mask: 0.5 },
-  { sim: 104, dye: 512, scale: 0.7, mask: 0.45 },
-  { sim: 88, dye: 384, scale: 0.5, mask: 0.38 },
+  { sim: 136, dye: 340000, screen: 740000, pressurePasses: 5 },
+  { sim: 108, dye: 200000, screen: 460000, pressurePasses: 3 },
+  { sim: 84, dye: 105000, screen: 260000, pressurePasses: 2 },
 ];
+const SOURCE_INTERVAL_MS = 140;
+// Vertical extent of the emitter, including room behind the navigation.
+const SOURCE_BOTTOM = -0.92;
+const SOURCE_TOP = 1.24;
+const SOURCE_SPAN = SOURCE_TOP - SOURCE_BOTTOM;
 const GLYPH_MIN_FONT_PX = 20; // smaller text collides as smooth word-shaped capsules
-const HIGHLIGHT_STRENGTH = 2.6;
-const PRESSURE_ITERATIONS = 12;
 const PRESSURE_DECAY = 0.8;
-const CURL = 10; // low: high vorticity creates speckly micro-eddies
-const VELOCITY_DISSIPATION = 0.4;
-const DENSITY_DISSIPATION = 1.6;
-const SPLAT_RADIUS = 0.22;
-const SPLAT_FORCE = 5200;
-const COLOR_INTENSITY = 0.14;
-// Bioluminescent palette: hue drifts between teal (0.47), cyan and deep blue (0.62).
-const HUE_CENTER = 0.545;
-const HUE_SWING = 0.075;
-const HUE_DRIFT_SPEED = 0.22; // radians per second of the slow drift
-const BLOOM = 0.9; // soft halo around bright smoke
-const AGITATION_GLOW = 1.4; // extra brightness where the smoke is moving fast
-const SPARKLE = 1; // glinting specks where the water is disturbed
-const ACTIVE_FRAME_MS = 15.5; // ~60fps cap on 120Hz screens
-const IDLE_FRAME_MS = 32; // ~30fps once nothing has happened for a while
-const IDLE_AFTER_MS = 10000;
+const CURL = 8.5;
+const VELOCITY_DISSIPATION = 1.05;
+const ACTIVE_FRAME_MS = 1000 / 60;
+const IDLE_FRAME_MS = 1000 / 30;
+const SCROLL_SOLVE_MS = 1000 / 30;
+const SCROLL_GRACE_MS = 80;
+const FRAME_TOLERANCE_MS = 3;
+const SETTLE_AFTER_MS = 950;
+const IDLE_AFTER_MS = 2900;
 
-const FIXED_SELECTOR = '.site-rail, .nav__mobilebar, .nav__mobile, .story-subnav, .gallery__panel, .bg-toggle';
-const GLASS_SELECTOR = '.card, .hero__portrait-notes p';
-const SOLID_SELECTOR = '.btn, .chip, .hero__status, .hero__scroll, .nav__toggle, .hero__portrait-frame, .project__cover, img';
+const FIXED_SELECTOR = '.nav, .nav__mobile, .story-subnav, .gallery__panel';
+const GLASS_SELECTOR = '.card';
+const SOLID_SELECTOR = '.btn, .chip, .hero__period, .project__cover, img';
 const BLOCK_SELECTOR = `${FIXED_SELECTOR}, ${GLASS_SELECTOR}, ${SOLID_SELECTOR}`;
 
 const vertexShader = `#version 300 es
@@ -72,10 +71,10 @@ const header = `#version 300 es
 precision highp float;
 precision highp sampler2D;
 in vec2 vUv; in vec2 vL; in vec2 vR; in vec2 vT; in vec2 vB;
-out vec4 fragColor;
+layout(location=0) out vec4 fragColor;
 `;
 
-// uObstacle: page band (scrolls with the document, mapped via maskTransform).
+// uObstacle: page (scrolls with the document, mapped via maskTransform).
 // uFixed: viewport-space fixed/sticky panels (do not move with scroll).
 const obstacleFns = `
 uniform sampler2D uObstacle; uniform sampler2D uFixed; uniform vec2 maskTransform; uniform vec2 scrollVelocity;
@@ -96,22 +95,59 @@ float solid(vec2 uv) { return step(0.5, obstacle(uv)); }
 vec2 solidVelocity(vec2 uv) { return fixedAt(uv) > 0.5 ? vec2(0.0) : scrollVelocity; }
 `;
 
+const emission = `
+uniform sampler2D sourceA; uniform sampler2D sourceB;
+uniform vec2 sceneY; uniform float phase;
+vec2 sourceUv() { return vec2(vUv.x, (vUv.y-1.0)*sceneY.x + sceneY.y); }
+vec3 emission(vec2 uv) {
+  return mix(texture(sourceA,uv).rgb, texture(sourceB,uv).rgb, phase);
+}`;
+
+const finish = `
+uniform float cover;
+void display(vec3 light, float activity, float ink) {
+  float grain = fract(sin(dot(gl_FragCoord.xy, vec2(127.1, 311.7))) * 43758.5453)-0.5;
+  light = light*(0.97+grain*0.13) + grain*0.015;
+  float exposure = mix(0.04 + 0.44*activity, 1.0, cover*cover);
+  vec3 c = light * exposure * (1.0-0.72*ink*activity);
+  // Composite the premultiplied light over --bg here, at canvas resolution.
+  // The browser can then present an opaque layer at full display density.
+  float alpha = clamp(max(c.r,max(c.g,c.b)), 0.0, 1.0);
+  fragColor = vec4(max(c,vec3(0.0)) + (1.0-alpha)*vec3(9.0,10.0,16.0)/255.0, 1.0);
+}`;
+
 const shaders = {
-  splat: `${header}
-uniform sampler2D uTarget; uniform float aspectRatio; uniform vec3 color; uniform vec2 point; uniform float radius;
+  // Sweep the force over the whole path between frames, including quick swipes.
+  stir: `${header}
+uniform sampler2D uVelocity;
+uniform vec2 point; uniform vec2 path; uniform float radius;
+uniform vec2 impulse; uniform float drag; uniform float spin;
 void main() {
-  vec2 p = vUv - point;
-  p.x *= aspectRatio;
-  fragColor = vec4(textureLod(uTarget, vUv, 0.0).xyz + exp(-dot(p, p) / radius) * color, 1.0);
+  vec2 grid = vec2(textureSize(uVelocity, 0));
+  vec2 p = (vUv - point) * grid;
+  vec2 d = path * grid;
+  p += d * clamp(-dot(p,d)/max(dot(d,d),0.001),0.0,1.0);
+  p /= radius;
+  float weight = exp(-dot(p,p));
+  vec2 v = texture(uVelocity, vUv).xy;
+  // A tap spins the core and sheds two counter-rotating eddies.
+  vec2 tangent = vec2(-p.y,p.x);
+  vec2 twist = tangent + vec2(p.x,-p.y)*0.8 - 2.0*p.x*p.y*tangent;
+  v = mix(v,impulse,drag*weight) + spin*twist*weight;
+  fragColor = vec4(v,0.0,1.0);
 }`,
+  // Midpoint integration for both momentum and the dye prediction.
   advection: `${header}
-uniform sampler2D uVelocity; uniform sampler2D uSource; uniform vec2 texelSize; uniform float dt; uniform float dissipation;
+uniform sampler2D uVelocity; uniform sampler2D uSource;
+uniform vec2 texelSize; uniform float dt; uniform float dissipation;
 void main() {
-  vec2 coord = vUv - dt * texture(uVelocity, vUv).xy * texelSize;
-  fragColor = textureLod(uSource, coord, 0.0) / (1.0 + dissipation * dt);
+  vec2 mid = vUv - 0.5 * dt * texelSize * texture(uVelocity, vUv).xy;
+  vec2 origin = vUv - dt * texelSize * texture(uVelocity, mid).xy;
+  fragColor = textureLod(uSource, origin, 0.0) / (1.0 + dissipation * dt);
 }`,
   divergence: `${header}${obstacleFns}
 uniform sampler2D uVelocity; uniform sampler2D uSolid;
+uniform sampler2D uPressure; uniform float decay;
 float solidCell(vec2 uv) { return texture(uSolid, uv).x; }
 void main() {
   float L = texture(uVelocity, vL).x;
@@ -127,7 +163,9 @@ void main() {
   if (solidCell(vR) > 0.5) R = solidVelocity(vR).x;
   if (solidCell(vT) > 0.5) T = solidVelocity(vT).y;
   if (solidCell(vB) > 0.5) B = solidVelocity(vB).y;
-  fragColor = vec4(0.5 * (R - L + T - B), 0.0, 0.0, 1.0);
+  // Pack pressure, divergence and solid fraction into a single stencil.
+  float pressure = decay * texture(uPressure, vUv).x;
+  fragColor = vec4(pressure, 0.5 * (R - L + T - B), solidCell(vUv), 1.0);
 }`,
   curl: `${header}
 uniform sampler2D uVelocity;
@@ -153,8 +191,7 @@ void main() {
   vec2 velocity = texture(uVelocity, vUv).xy + force * dt;
   fragColor = vec4(clamp(velocity, -1000.0, 1000.0), 0.0, 1.0);
 }`,
-  // Solid cells are baked into a mask once per step, so the pressure loop
-  // reads one texture instead of re-deriving obstacles every iteration.
+  // Rebuild the solid cells only when the document or viewport moves.
   solidMask: `${header}${obstacleFns}
 uniform vec2 texelSize;
 void main() {
@@ -164,88 +201,152 @@ void main() {
   for (int x = -1; x <= 1; x++) {
     for (int y = -1; y <= 1; y++) sum += obstacle(vUv + vec2(float(x), float(y)) * texelSize * 0.75);
   }
-  fragColor = vec4(smoothstep(0.3, 0.7, sum / 9.0), 0.0, 0.0, 1.0);
+  // Cache the soft text halo alongside the collisions. Both move together.
+  float ink = smoothstep(0.015,0.52,obstacleSoft(vUv,2.1));
+  fragColor = vec4(smoothstep(0.3, 0.7, sum / 9.0), ink, 0.0, 1.0);
 }`,
+  // Two Jacobi iterations in one draw. The first iteration only needs to
+  // compute the center and its four neighbors. They share the corner taps.
   pressure: `${header}
-uniform sampler2D uPressure; uniform sampler2D uDivergence; uniform sampler2D uSolid;
+uniform sampler2D uPressure; uniform vec2 texelSize;
+vec3 cell(vec2 uv) { return textureLod(uPressure,uv,0.0).rgb; }
+float neighbor(vec3 n, float p) { return n.b > 0.5 ? p : n.r; }
+float jacobi(vec3 c, vec3 l, vec3 r, vec3 t, vec3 b) {
+  return 0.25 * (neighbor(l,c.r) + neighbor(r,c.r) + neighbor(t,c.r) + neighbor(b,c.r) - c.g);
+}
 void main() {
-  float C = texture(uPressure, vUv).x;
-  float L = texture(uSolid, vL).x > 0.5 ? C : texture(uPressure, vL).x;
-  float R = texture(uSolid, vR).x > 0.5 ? C : texture(uPressure, vR).x;
-  float T = texture(uSolid, vT).x > 0.5 ? C : texture(uPressure, vT).x;
-  float B = texture(uSolid, vB).x > 0.5 ? C : texture(uPressure, vB).x;
-  fragColor = vec4((L + R + B + T - texture(uDivergence, vUv).x) * 0.25, 0.0, 0.0, 1.0);
+  vec3 c = cell(vUv), l = cell(vL), r = cell(vR), t = cell(vT), b = cell(vB);
+  vec3 lt = cell(vec2(vL.x,vT.y)), rt = cell(vec2(vR.x,vT.y));
+  vec3 lb = cell(vec2(vL.x,vB.y)), rb = cell(vec2(vR.x,vB.y));
+  float p = jacobi(c,l,r,t,b);
+  // Match CLAMP_TO_EDGE and the no-flow boundary at solid neighbors.
+  float L = vL.x < 0.0 || l.b > 0.5 ? p : jacobi(l,cell(vL-vec2(texelSize.x,0.0)),c,lt,lb);
+  float R = vR.x > 1.0 || r.b > 0.5 ? p : jacobi(r,c,cell(vR+vec2(texelSize.x,0.0)),rt,rb);
+  float T = vT.y > 1.0 || t.b > 0.5 ? p : jacobi(t,lt,rt,cell(vT+vec2(0.0,texelSize.y)),c);
+  float B = vB.y < 0.0 || b.b > 0.5 ? p : jacobi(b,lb,rb,c,cell(vB-vec2(0.0,texelSize.y)));
+  fragColor = vec4(0.25 * (L + R + T + B - c.g), c.gb, 1.0);
 }`,
   gradient: `${header}${obstacleFns}
-uniform sampler2D uPressure; uniform sampler2D uVelocity; uniform sampler2D uSolid;
+uniform sampler2D uPressure; uniform sampler2D uVelocity;
+float neighbor(vec2 uv, float p) {
+  vec3 n = texture(uPressure,uv).rgb;
+  return n.b > 0.5 ? p : n.r;
+}
 void main() {
-  float C = texture(uPressure, vUv).x;
-  float L = texture(uSolid, vL).x > 0.5 ? C : texture(uPressure, vL).x;
-  float R = texture(uSolid, vR).x > 0.5 ? C : texture(uPressure, vR).x;
-  float T = texture(uSolid, vT).x > 0.5 ? C : texture(uPressure, vT).x;
-  float B = texture(uSolid, vB).x > 0.5 ? C : texture(uPressure, vB).x;
-  vec2 velocity = texture(uVelocity, vUv).xy - vec2(R - L, T - B);
-  fragColor = vec4(mix(velocity, solidVelocity(vUv), texture(uSolid, vUv).x), 0.0, 1.0);
+  vec3 c = texture(uPressure, vUv).rgb;
+  float L = neighbor(vL,c.r), R = neighbor(vR,c.r);
+  float T = neighbor(vT,c.r), B = neighbor(vB,c.r);
+  vec2 velocity = texture(uVelocity, vUv).xy - 0.5 * vec2(R - L, T - B);
+  fragColor = vec4(mix(velocity, solidVelocity(vUv), c.b), 0.0, 1.0);
 }`,
-  maskVelocity: `${header}${obstacleFns}
-uniform sampler2D uVelocity; uniform sampler2D uSolid;
-void main() {
-  fragColor = vec4(mix(texture(uVelocity, vUv).xy, solidVelocity(vUv), texture(uSolid, vUv).x), 0.0, 1.0);
-}`,
-  maskDye: `${header}${obstacleFns}
-uniform sampler2D uSource; uniform float fade;
-void main() {
-  // Smoke inside a solid thins out, so it reads as stopping at the edge.
-  fragColor = textureLod(uSource, vUv, 0.0) * (1.0 - fade * smoothstep(0.35, 0.9, obstacle(vUv)));
-}`,
-  clear: `${header}
+  copy: `${header}
 uniform sampler2D uTexture; uniform float value;
-void main() { fragColor = value * texture(uTexture, vUv); }`,
-  display: `${header}${obstacleFns}
-uniform sampler2D uTexture; uniform sampler2D uVelocity; uniform vec2 dyeTexel; uniform vec2 haloStep;
-uniform float highlight; uniform float bloom; uniform float agitationGlow; uniform float sparkle; uniform float time;
-vec3 dyeAt(vec2 uv, float lod) { return textureLod(uTexture, uv, lod).rgb; }
-float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+void main() { fragColor = value * textureLod(uTexture, vUv, 0.0); }`,
+
+  // Two attachments let us cache both outputs of the expensive noise function.
+  source: `${header}${flowShader}
+layout(location=1) out vec4 pigmentColor;
 void main() {
-  // Smoke, lightly filtered to smooth fine mottling.
-  vec2 o = dyeTexel * 1.25;
-  vec3 c = (dyeAt(vUv, 0.0) * 4.0
-    + dyeAt(vUv + vec2(o.x, o.y), 0.0) + dyeAt(vUv + vec2(-o.x, o.y), 0.0)
-    + dyeAt(vUv + vec2(o.x, -o.y), 0.0) + dyeAt(vUv + vec2(-o.x, -o.y), 0.0)) / 8.0;
+  vec3 pigment;
+  fragColor = vec4(ribbonSource(vUv, pigment), 1.0);
+  pigmentColor = vec4(pigment * 0.2, 1.0);
+}`,
 
-  // Bioluminescence: like plankton, the water lights up where it is disturbed.
-  float speed = length(textureLod(uVelocity, vUv, 0.0).xy);
-  float agitation = smoothstep(4.0, 140.0, speed);
-  c *= 1.0 + agitation * agitationGlow;
-  c += (dyeAt(vUv, 2.5) * 0.55 + dyeAt(vUv, 4.5) * 0.45) * bloom;
+  // RGB is pigment density, alpha remembers how recently the parcel was stirred.
+  dye: `${header}${emission}
+uniform sampler2D pigmentA; uniform sampler2D pigmentB;
+uniform sampler2D uDye; uniform sampler2D uPredicted;
+uniform sampler2D uVelocity; uniform sampler2D uCurl; uniform sampler2D uSolid;
+uniform vec2 texelSize; uniform float dt;
+uniform bool correct; uniform float relax;
 
-  // Sparkles: sparse glinting specks, only in disturbed, lit water.
-  vec2 cellSize = vec2(6.0);
-  vec2 cell = floor(gl_FragCoord.xy / cellSize);
-  float h = hash(cell);
-  vec2 spot = vec2(hash(cell + 3.7), hash(cell + 9.1)) * 0.6 + 0.2;
-  float dist = length(fract(gl_FragCoord.xy / cellSize) - spot);
-  float twinkle = 0.5 + 0.5 * sin(time * 7.0 + h * 60.0);
-  float lit = clamp(dot(dyeAt(vUv, 1.0), vec3(0.333)) * 10.0, 0.0, 1.0);
-  float glint = step(0.82, h) * smoothstep(0.28, 0.0, dist) * twinkle * agitation * lit;
-  c += glint * sparkle * vec3(0.55, 0.9, 1.0);
+// MacCormack correction recovers thin threads lost to repeated interpolation.
+// Bound the correction by the four donor cells to prevent ringing.
+vec4 transport(vec2 velocity) {
+  // A stationary parcel already contains the donor value.
+  if (dot(velocity,velocity) < 1e-8) return textureLod(uDye,vUv,0.0);
+  vec2 back = textureLod(uVelocity,vUv - 0.5*dt*velocity,0.0).xy * texelSize;
+  // Midpoint transport alone is sufficient while the page is scrolling.
+  if (!correct) return textureLod(uDye,vUv-dt*back,0.0);
+  vec2 forward = textureLod(uVelocity,vUv + 0.5*dt*velocity,0.0).xy * texelSize;
+  vec4 predicted = textureLod(uPredicted,vUv,0.0);
+  vec4 reversed = textureLod(uPredicted,vUv + dt*forward,0.0);
+  vec4 corrected = predicted + 0.5*(textureLod(uDye,vUv,0.0)-reversed);
+  vec2 cell = 1.0 / vec2(textureSize(uDye,0));
+  vec2 donor = (floor((vUv-dt*back)/cell - 0.5) + 0.5) * cell;
+  vec4 a = textureLod(uDye,donor,0.0);
+  vec4 b = textureLod(uDye,donor + vec2(cell.x,0.0),0.0);
+  vec4 c = textureLod(uDye,donor + vec2(0.0,cell.y),0.0);
+  vec4 d = textureLod(uDye,donor + cell,0.0);
+  return clamp(corrected, min(min(a,b),min(c,d)), max(max(a,b),max(c,d)));
+}
+void main() {
+  vec2 uv = sourceUv();
+  vec3 source = emission(uv);
+  if (dt == 0.0) {
+    fragColor = vec4(source,0.0);
+    return;
+  }
 
-  float inside = smoothstep(0.2, 0.6, obstacle(vUv));
+  vec2 v = texture(uVelocity,vUv).xy;
+  if (relax > 0.0) {
+    // Keep transporting the actual pigment, but stop lifting new color.
+    // Write the fading wake back so a new stroke can pick it up at any time.
+    vec4 parcel = textureLod(uDye, vUv - dt * v * texelSize, 0.0);
+    float activity = parcel.a * exp(-1.08*dt) * (1.0-relax);
+    float retention = exp(-dt*mix(11.0,0.67,smoothstep(0.0,0.41,activity)));
+    fragColor = vec4(mix(source,parcel.rgb,retention*(1.0-relax)),activity);
+    return;
+  }
+  vec4 carried = transport(v * texelSize);
+  float speed = length(v) * max(texelSize.x,texelSize.y);
+  float spin = abs(texture(uCurl,vUv).x);
+  float fluid = 1.0 - texture(uSolid,vUv).x;
+  float motion = smoothstep(0.025,0.26,speed)*fluid;
+  float activity = max(carried.a*exp(-1.08*dt),motion);
 
-  // Highlight: a smooth halo just outside anything solid (from the blurred
-  // obstacle field), lit by the local smoke colour (from the dye mipmaps).
-  float halo = 0.25 * (obstacleSoft(vUv + haloStep * vec2(0.5, 0.5), 2.0) + obstacleSoft(vUv + haloStep * vec2(-0.5, 0.5), 2.0)
-    + obstacleSoft(vUv + haloStep * vec2(0.5, -0.5), 2.0) + obstacleSoft(vUv + haloStep * vec2(-0.5, -0.5), 2.0));
-  float rim = smoothstep(0.04, 0.5, halo) * (1.0 - inside);
-  c += rim * dyeAt(vUv, 3.0) * highlight * (1.0 + agitation);
+  // Moving fluid carries its color away. Quiet regions replenish the folds.
+  float retention = exp(-dt*mix(11.0,0.67,smoothstep(0.0,0.41,activity)));
+  vec3 density = mix(source,carried.rgb,retention);
+  // Turbulence lifts more of the same pigment, even in the dark center.
+  vec3 pigment = 5.0 * mix(texture(pigmentA,uv).rgb, texture(pigmentB,uv).rgb, phase);
+  float lift = 0.63*smoothstep(0.035,0.53,speed) + 4.4*smoothstep(3.5,19.0,spin);
+  density += dt * pigment * lift * motion * exp(-2.55*density.b);
+  fragColor = vec4(density,activity);
+}`,
 
-  // Inside glass, nearby smoke bleeds in as a soft frosted glow.
-  c = mix(c, dyeAt(vUv, 4.5) * 2.4, inside);
+  rest: `${header}${emission}${finish}
+void main() { display(1.0-exp(-emission(sourceUv())), 0.0, 0.0); }`,
 
-  c = 1.0 - exp(-c * 1.5);   // soft tone map: bright cores glow without clipping
-  c *= 0.78;                  // cap brightness so text stays readable
-  float a = clamp(max(c.r, max(c.g, c.b)), 0.0, 1.0);
-  fragColor = vec4(c, a);     // premultiplied alpha over the page
+  // Only two blur scales are needed for the glow. Four bilinear samples
+  // average each block without generating a mip chain on every frame.
+  blur: `${header}
+uniform sampler2D uTexture;
+void main() {
+  fragColor = 0.25 * (texture(uTexture,vec2(vL.x,vB.y)) + texture(uTexture,vec2(vR.x,vB.y))
+                    + texture(uTexture,vec2(vL.x,vT.y)) + texture(uTexture,vec2(vR.x,vT.y)));
+}`,
+
+  display: `${header}${finish}
+uniform sampler2D uDye; uniform sampler2D uNear; uniform sampler2D uHaze;
+uniform sampler2D uSolid; uniform float obstacleStrength;
+vec3 illuminate(vec4 dye) {
+  // Light scatters through the moving dye. Compare density at two scales
+  // to catch light along the fine ridges where a current folds over.
+  vec4 haze = textureLod(uHaze,vUv,0.0);
+  if (dye.a + haze.a == 0.0) return dye.rgb;
+  vec4 nearField = textureLod(uNear,vUv,0.0);
+  float ridge = max(0.0, dye.b - 0.45*nearField.b - 0.55*haze.b);
+  vec3 sheen = vec3(0.80,0.86,1.0) * ridge * 1.8;
+  vec3 glow = 0.37*haze.rgb + 0.1*nearField.rgb;
+  return mix(dye.rgb,nearField.rgb,0.23*dye.a) + sheen*dye.a + glow*haze.a;
+}
+void main() {
+  vec4 dye = textureLod(uDye,vUv,0.0);
+  vec3 light = 1.0-exp(-illuminate(dye));
+  // Touch devices skip the glyph mask. Limit moving highlights across the page.
+  float ink = dye.a > 0.0 && obstacleStrength > 0.0 ? textureLod(uSolid,vUv,0.0).g : 0.44;
+  display(light,dye.a,ink);
 }`,
 };
 
@@ -253,28 +354,13 @@ type ProgramName = keyof typeof shaders;
 type Uniforms = Record<string, WebGLUniformLocation | null>;
 type Program = { program: WebGLProgram; uniforms: Uniforms };
 type FBO = { texture: WebGLTexture; fbo: WebGLFramebuffer; width: number; height: number; texelX: number; texelY: number };
+type Source = FBO & { pigment: WebGLTexture };
 type DoubleFBO = { read: FBO; write: FBO; swap: () => void; width: number; height: number; texelX: number; texelY: number };
 type Box = { element: Element; radius: number };
 type IconPath = { path: Path2D; fill: boolean; stroke: boolean; lineWidth: number };
 type Icon = { element: SVGSVGElement; viewBox: [number, number, number, number]; paths: IconPath[] };
 type Word = { range: Range; text: string };
 type TextRun = { node: Text; parent: Element; data: string; words: Word[]; whole: Range; font: string; upper: boolean; ascent: number; size: number };
-
-const hsvToRgb = (h: number, s: number, v: number): [number, number, number] => {
-  const i = Math.floor(h * 6);
-  const f = h * 6 - i;
-  const p = v * (1 - s);
-  const q = v * (1 - f * s);
-  const t = v * (1 - (1 - f) * s);
-  switch (i % 6) {
-    case 0: return [v, t, p];
-    case 1: return [q, v, p];
-    case 2: return [p, v, t];
-    case 3: return [p, q, v];
-    case 4: return [t, p, v];
-    default: return [v, p, q];
-  }
-};
 
 const roundedRect = (context: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) => {
   context.beginPath();
@@ -283,28 +369,25 @@ const roundedRect = (context: CanvasRenderingContext2D, x: number, y: number, w:
   context.fill();
 };
 
-type FluidSmokeProps = { visible?: boolean; running?: boolean };
+type FluidSmokeProps = { visible?: boolean };
 
-const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeProps) => {
+const FluidSmoke = ({ visible = true }: FluidSmokeProps) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const runningRef = useRef(runningProp);
-  const controlRef = useRef<{ setRunning: (value: boolean) => void } | null>(null);
-
-  useEffect(() => {
-    runningRef.current = runningProp;
-    controlRef.current?.setRunning(runningProp);
-  }, [runningProp]);
+  const [generation, restart] = useReducer((n: number) => n + 1, 0);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || typeof window.matchMedia !== 'function') return;
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-    if (reducedMotion.matches) return;
+    if (reducedMotion.matches) {
+      reducedMotion.addEventListener?.('change', restart);
+      return () => reducedMotion.removeEventListener?.('change', restart);
+    }
 
     let maybeGl: WebGL2RenderingContext | null = null;
     try {
       maybeGl = canvas.getContext('webgl2', {
-        alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false,
+        alpha: false, antialias: false, depth: false, stencil: false,
         preserveDrawingBuffer: false, powerPreference: 'high-performance',
       });
     } catch {
@@ -325,21 +408,31 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       const shader = gl.createShader(type)!;
       gl.shaderSource(shader, source);
       gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) || 'shader');
       return shader;
     };
 
     let programs: Record<ProgramName, Program>;
     try {
+      // Queue all compilation and linking before the first synchronous status
+      // query. Chrome can then compile independent programs concurrently.
       const vertex = compile(gl.VERTEX_SHADER, vertexShader);
+      const linked = (Object.keys(shaders) as ProgramName[]).map((name) => {
+        const program = gl.createProgram()!;
+        gl.attachShader(program, vertex);
+        const fragment = compile(gl.FRAGMENT_SHADER, shaders[name]);
+        gl.attachShader(program, fragment);
+        gl.deleteShader(fragment);
+        gl.bindAttribLocation(program, 0, 'aPosition');
+        gl.linkProgram(program);
+        return { name, program };
+      });
+      gl.deleteShader(vertex);
+      if (linked.some(({ program }) => !gl.getProgramParameter(program, gl.LINK_STATUS))) {
+        linked.forEach(({ program }) => gl.deleteProgram(program));
+        return;
+      }
       programs = Object.fromEntries(
-        (Object.keys(shaders) as ProgramName[]).map((name) => {
-          const program = gl.createProgram()!;
-          gl.attachShader(program, vertex);
-          gl.attachShader(program, compile(gl.FRAGMENT_SHADER, shaders[name]));
-          gl.bindAttribLocation(program, 0, 'aPosition');
-          gl.linkProgram(program);
-          if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || 'link');
+        linked.map(({ name, program }) => {
           const uniforms: Uniforms = {};
           const count = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) as number;
           for (let i = 0; i < count; i += 1) {
@@ -353,19 +446,21 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       return;
     }
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    const vertices = gl.createBuffer();
+    const indices = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, -1, 1, 1, 1, 1, -1]), gl.STATIC_DRAW);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indices);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0, 1, 2, 0, 2, 3]), gl.STATIC_DRAW);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.enableVertexAttribArray(0);
     gl.disable(gl.BLEND);
 
     // ---- Render targets ------------------------------------------------------
-    const createFBO = (width: number, height: number, internalFormat: number, format: number, filter: number, minFilter = filter): FBO => {
+    const createFBO = (width: number, height: number, internalFormat: number, format: number, filter: number): FBO => {
       const texture = gl.createTexture()!;
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -378,16 +473,29 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       gl.clear(gl.COLOR_BUFFER_BIT);
       return { texture, fbo, width, height, texelX: 1 / width, texelY: 1 / height };
     };
-    const createDoubleFBO = (width: number, height: number, internalFormat: number, format: number, filter: number, minFilter = filter): DoubleFBO => {
+    const createDoubleFBO = (width: number, height: number, internalFormat: number, format: number, filter: number): DoubleFBO => {
       const pair: DoubleFBO = {
-        read: createFBO(width, height, internalFormat, format, filter, minFilter),
-        write: createFBO(width, height, internalFormat, format, filter, minFilter),
+        read: createFBO(width, height, internalFormat, format, filter),
+        write: createFBO(width, height, internalFormat, format, filter),
         swap: () => { const temp = pair.read; pair.read = pair.write; pair.write = temp; },
         width, height, texelX: 1 / width, texelY: 1 / height,
       };
       return pair;
     };
     const deleteFBO = (target: FBO) => { gl.deleteTexture(target.texture); gl.deleteFramebuffer(target.fbo); };
+
+    const createSource = (w: number, h: number): Source => {
+      const target = createFBO(w, h, gl.RGBA16F, gl.RGBA, gl.LINEAR);
+      const pigment = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, pigment);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, pigment, 0);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+      return { ...target, pigment };
+    };
 
     const createMaskTexture = () => {
       const texture = gl.createTexture()!;
@@ -411,15 +519,29 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       gl.generateMipmap(gl.TEXTURE_2D);
     };
 
-    // Phones and tablets start one tier lighter.
+    // Chrome still composites the entire physical viewport even though the
+    // canvas backing store is capped. Reserve headroom on large Retina screens.
     const touchDevice = window.matchMedia('(hover: none), (pointer: coarse)').matches;
-    let quality = touchDevice ? 1 : 0;
+    const startingQuality = () => {
+      const displayPixels = viewW() * viewH() * window.devicePixelRatio ** 2;
+      return touchDevice || displayPixels >= 4_000_000 ? 1 : 0;
+    };
+    let quality = startingQuality();
+    let sourceA: Source;
+    let sourceB: Source;
+    let sourceTime = -Infinity;
+    let sourceEnd = -Infinity;
     let dye: DoubleFBO;
+    let nearField: FBO;
+    let haze: FBO;
+    let predicted: FBO;
+    let seeded = false;
+    let solidsDirty = true;
     let velocity: DoubleFBO;
-    let divergence: FBO;
     let curl: FBO;
     let solidCells: FBO;
     let pressure: DoubleFBO;
+    let lastSolve: number | null = null;
 
     const resolution = (base: number) => {
       const aspect = gl.drawingBufferWidth / gl.drawingBufferHeight;
@@ -429,14 +551,19 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       return gl.drawingBufferWidth > gl.drawingBufferHeight ? { w: max, h: min } : { w: min, h: max };
     };
 
-    const disposeTargets = () => {
+    const disposeTargets = (keepState = false) => {
       if (!dye) return;
-      [dye.read, dye.write, velocity.read, velocity.write, pressure.read, pressure.write, divergence, curl, solidCells].forEach(deleteFBO);
+      for (const source of [sourceA, sourceB]) {
+        gl.deleteTexture(source.pigment);
+        deleteFBO(source);
+      }
+      if (!keepState) [dye.read, velocity.read].forEach(deleteFBO);
+      [dye.write, predicted, nearField, haze, velocity.write, pressure.read, pressure.write, curl, solidCells].forEach(deleteFBO);
     };
 
     // ---- Obstacle maps -------------------------------------------------------
     const pageCanvas = document.createElement('canvas');
-    const pageContext = pageCanvas.getContext('2d');
+    const pageContext = pageCanvas.getContext('2d', { willReadFrequently: true });
     const fixedCanvas = document.createElement('canvas');
     const fixedContext = fixedCanvas.getContext('2d');
     if (!pageContext || !fixedContext) return;
@@ -449,8 +576,7 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     const runCache = new WeakMap<Text, TextRun>();
     let collected = false;
     let pageDirty = true;
-    let bandTop = 0; // document y (CSS px) of the band's top edge
-    let bandHeight = 1; // CSS px
+    let pageHeight = 1;
     let fixedSignature = '';
 
     const radiusOf = (element: Element) => parseFloat(getComputedStyle(element).borderTopLeftRadius) || 0;
@@ -496,10 +622,13 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
         const style = getComputedStyle(parent);
         const font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
         let run = runCache.get(node);
-        if (!run || run.data !== node.data) {
+        const size = parseFloat(style.fontSize) || 16;
+        if (!run || run.data !== node.data || run.size !== size) {
           const words: Word[] = [];
           const pattern = /\S+/g;
-          for (let match = pattern.exec(node.data); match; match = pattern.exec(node.data)) {
+          while (size >= GLYPH_MIN_FONT_PX) {
+            const match = pattern.exec(node.data);
+            if (!match) break;
             const range = document.createRange();
             range.setStart(node, match.index);
             range.setEnd(node, match.index + match[0].length);
@@ -516,30 +645,29 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
           run.font = font;
         }
         run.upper = style.textTransform === 'uppercase';
-        run.size = parseFloat(style.fontSize) || 16;
+        run.size = size;
         next.push(run);
       }
       runs = next;
       collected = true;
     };
 
-    /** Rasterise everything that scrolls with the page into a 3-viewport band. */
-    const renderPageBand = () => {
+    // Store one bounded document mask. Rebuilding a viewport band mid-scroll
+    // required layout reads and a synchronous canvas upload on the hot path.
+    const renderPageMask = () => {
       if (!collected) collectElements();
-      const scale = QUALITY[quality].mask;
       const viewWidth = viewW();
-      const viewHeight = viewH();
-      bandHeight = viewHeight * 3;
-      bandTop = window.scrollY - viewHeight;
+      pageHeight = Math.max(viewH(), document.documentElement.scrollHeight);
+      const scale = Math.min(0.32, 4096 / pageHeight, 640 / viewWidth);
       const width = Math.max(1, Math.round(viewWidth * scale));
-      const height = Math.max(1, Math.round(bandHeight * scale));
+      const height = Math.max(1, Math.round(pageHeight * scale));
       if (pageCanvas.width !== width || pageCanvas.height !== height) {
         pageCanvas.width = width;
         pageCanvas.height = height;
       }
       const ctx = pageContext;
-      const offsetY = window.scrollY - bandTop; // viewport y -> band y
-      const inBand = (rect: DOMRect) => rect.width >= 1 && rect.height >= 1 && rect.bottom + offsetY > 0 && rect.top + offsetY < bandHeight && rect.right > 0 && rect.left < viewWidth;
+      const offsetY = window.scrollY;
+      const visible = (rect: DOMRect) => rect.width >= 1 && rect.height >= 1 && rect.right > 0 && rect.left < viewWidth;
 
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, width, height);
@@ -550,12 +678,12 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
 
       boxes.forEach(({ element, radius }) => {
         const rect = element.getBoundingClientRect();
-        if (inBand(rect)) roundedRect(ctx, rect.left * scale, (rect.top + offsetY) * scale, rect.width * scale, rect.height * scale, radius * scale);
+        if (visible(rect)) roundedRect(ctx, rect.left * scale, (rect.top + offsetY) * scale, rect.width * scale, rect.height * scale, radius * scale);
       });
 
       icons.forEach(({ element, viewBox, paths }) => {
         const rect = element.getBoundingClientRect();
-        if (!inBand(rect)) return;
+        if (!visible(rect)) return;
         const [vx, vy, vw, vh] = viewBox;
         const kx = (rect.width / vw) * scale;
         const ky = (rect.height / vh) * scale;
@@ -569,13 +697,12 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
 
       ctx.textBaseline = 'alphabetic';
       runs.forEach((run) => {
-        if (!inBand(run.parent.getBoundingClientRect())) return;
         if (run.size < GLYPH_MIN_FONT_PX) {
           // Small text: one smooth capsule per line avoids the grainy look
           // tiny glyph shapes give the smoke.
           ctx.setTransform(1, 0, 0, 1, 0, 0);
           Array.from(run.whole.getClientRects()).forEach((rect) => {
-            if (!inBand(rect)) return;
+            if (!visible(rect)) return;
             const top = rect.top + rect.height * 0.2;
             const h = rect.height * 0.62;
             roundedRect(ctx, (rect.left - 2) * scale, (top + offsetY) * scale, (rect.width + 4) * scale, h * scale, (h / 2) * scale);
@@ -585,7 +712,7 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
         ctx.font = run.font;
         run.words.forEach(({ range, text }) => {
           const rect = range.getBoundingClientRect();
-          if (!inBand(rect)) return;
+          if (!visible(rect)) return;
           const label = run.upper ? text.toUpperCase() : text;
           const measured = ctx.measureText(label).width || 1;
           // Stretch to the laid-out width so letter-spacing and kerning line up.
@@ -596,17 +723,13 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       ctx.setTransform(1, 0, 0, 1, 0, 0);
 
       uploadMask(pageTexture, pageCanvas);
+      solidsDirty = true;
       pageDirty = false;
     };
 
     /** Fixed/sticky panels: cheap to measure; re-upload only when they move. */
     const updateFixed = () => {
-      // The mobile menu only counts while it is open.
-      const rects = fixedBoxes.map(({ element }) => (
-        element.classList.contains('nav__mobile') && !element.classList.contains('is-open')
-          ? new DOMRect(0, 0, 0, 0)
-          : element.getBoundingClientRect()
-      ));
+      const rects = fixedBoxes.map(({ element }) => element.getBoundingClientRect());
       const signature = rects.map((r) => `${r.left | 0},${r.top | 0},${r.width | 0},${r.height | 0}`).join(';') + `|${viewW()}x${viewH()}`;
       if (signature === fixedSignature) return;
       fixedSignature = signature;
@@ -624,29 +747,48 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
         roundedRect(fixedContext, rect.left * scale, rect.top * scale, rect.width * scale, rect.height * scale, fixedBoxes[index].radius * scale);
       });
       uploadMask(fixedTexture, fixedCanvas);
+      solidsDirty = true;
     };
 
     // ---- Sizing --------------------------------------------------------------
     const resizeCanvas = () => {
-      const scale = QUALITY[quality].scale;
+      const scale = Math.min(touchDevice ? 0.78 : 1, Math.sqrt(QUALITY[quality].screen / (viewW() * viewH())));
       canvas.width = Math.max(1, Math.round(viewW() * scale));
       canvas.height = Math.max(1, Math.round(viewH() * scale));
     };
 
-    const initTargets = () => {
-      disposeTargets();
+    const initTargets = (keepState = false) => {
+      const previous = keepState && seeded ? { dye: dye.read, velocity: velocity.read } : null;
+      disposeTargets(!!previous);
       const sim = resolution(QUALITY[quality].sim);
-      const dyeRes = resolution(viewW() < 760 ? Math.min(256, QUALITY[quality].dye) : QUALITY[quality].dye);
-      // Dye keeps mipmaps so the display pass can read smooth local averages.
-      dye = createDoubleFBO(dyeRes.w, dyeRes.h, gl.RGBA16F, gl.RGBA, gl.LINEAR, gl.LINEAR_MIPMAP_LINEAR);
-      [dye.read, dye.write].forEach((target) => { gl.bindTexture(gl.TEXTURE_2D, target.texture); gl.generateMipmap(gl.TEXTURE_2D); });
+      const dyeScale = Math.min(1, Math.sqrt(QUALITY[quality].dye / (canvas.width * canvas.height)));
+      const dyeRes = resolution(Math.min(canvas.width, canvas.height) * dyeScale);
+      sourceA = createSource(dyeRes.w, dyeRes.h);
+      sourceB = createSource(dyeRes.w, dyeRes.h);
+      sourceTime = -Infinity;
+      sourceEnd = -Infinity;
+      lastSolve = null;
+      dye = createDoubleFBO(dyeRes.w, dyeRes.h, gl.RGBA16F, gl.RGBA, gl.LINEAR);
+      const blurTarget = (divisor: number) => createFBO(
+        Math.ceil(dyeRes.w / divisor), Math.ceil(dyeRes.h / divisor), gl.RGBA16F, gl.RGBA, gl.LINEAR,
+      );
+      nearField = blurTarget(4);
+      haze = blurTarget(16);
+      predicted = createFBO(dyeRes.w, dyeRes.h, gl.RGBA16F, gl.RGBA, gl.LINEAR);
       velocity = createDoubleFBO(sim.w, sim.h, gl.RG16F, gl.RG, gl.LINEAR);
-      divergence = createFBO(sim.w, sim.h, gl.R16F, gl.RED, gl.NEAREST);
-      curl = createFBO(sim.w, sim.h, gl.R16F, gl.RED, gl.NEAREST);
-      solidCells = createFBO(sim.w, sim.h, gl.R16F, gl.RED, gl.LINEAR);
-      pressure = createDoubleFBO(sim.w, sim.h, gl.R16F, gl.RED, gl.NEAREST);
-      pageDirty = true;
-      fixedSignature = '';
+      // If adaptive quality changes mid-stroke, preserve the wake and convert
+      // velocity from old cells/second to new cells/second.
+      if (previous) {
+        copy(previous.dye, dye.read, 1);
+        copy(previous.velocity, velocity.read, velocity.width / previous.velocity.width);
+        deleteFBO(previous.dye);
+        deleteFBO(previous.velocity);
+      }
+      seeded = !!previous;
+      curl = createFBO(sim.w, sim.h, gl.R16F, gl.RED, gl.LINEAR);
+      solidCells = createFBO(sim.w, sim.h, gl.RG16F, gl.RG, gl.LINEAR);
+      pressure = createDoubleFBO(sim.w, sim.h, gl.RGBA16F, gl.RGBA, gl.NEAREST);
+      solidsDirty = true;
     };
 
     // ---- GL helpers ----------------------------------------------------------
@@ -687,39 +829,81 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     };
 
     // ---- Simulation ----------------------------------------------------------
-    const aspect = () => canvas.width / canvas.height;
-
-    const splat = (x: number, y: number, dx: number, dy: number, color: [number, number, number], radiusScale = 1) => {
-      const radius = (SPLAT_RADIUS / 100) * radiusScale * (aspect() > 1 ? aspect() : 1);
-      let u = use('splat');
-      gl.uniform1i(u.uTarget, bind(0, velocity.read.texture));
-      gl.uniform1f(u.aspectRatio, aspect());
-      gl.uniform2f(u.point, x, y);
-      gl.uniform3f(u.color, dx, dy, 0);
-      gl.uniform1f(u.radius, radius);
-      blit(velocity.write);
-      velocity.swap();
-
-      u = use('splat');
-      gl.uniform1i(u.uTarget, bind(0, dye.read.texture));
-      gl.uniform1f(u.aspectRatio, aspect());
-      gl.uniform2f(u.point, x, y);
-      gl.uniform3f(u.color, color[0], color[1], color[2]);
-      gl.uniform1f(u.radius, radius);
-      blit(dye.write);
-      dye.swap();
+    const copy = (source: FBO, target: FBO, factor: number) => {
+      const u = use('copy');
+      gl.uniform1i(u.uTexture, bind(0, source.texture));
+      gl.uniform1f(u.value, factor);
+      blit(target);
     };
 
-    const step = (dt: number) => {
+    const blur = (source: FBO, target: FBO) => {
+      const u = use('blur');
+      gl.uniform1i(u.uTexture, bind(0, source.texture));
+      gl.uniform2f(u.texelSize, source.texelX, source.texelY);
+      blit(target);
+    };
+
+    const stir = (x: number, y: number, dx: number, dy: number, dt: number, tap = false) => {
+      const size = Math.min(velocity.width, velocity.height);
+      // Express input in cells/sec, independent of the simulation resolution.
+      const speed = Math.hypot(dx * velocity.width, dy * velocity.height) / dt;
+      // Retain a response to slow strokes, but cap fast flicks.
+      const gain = 1.55 + 1.6 * Math.exp(-4 * speed / size);
+      const force = Math.min(gain, (size * 2.2) / Math.max(speed, 1)) / dt;
+      const u = use('stir');
+      gl.uniform1i(u.uVelocity, bind(0, velocity.read.texture));
+      gl.uniform2f(u.point, x, y);
+      gl.uniform2f(u.path, dx, dy);
+      gl.uniform2f(u.impulse, dx * velocity.width * force, dy * velocity.height * force);
+      gl.uniform1f(u.drag, tap ? 0 : 1 - Math.exp(-dt * 38));
+      gl.uniform1f(u.spin, tap ? size * 1.6 : 0);
+      gl.uniform1f(u.radius, size * (tap ? 0.093 : 0.063));
+      blit(velocity.write);
+      velocity.swap();
+    };
+
+    const advect = (source: FBO, target: FBO, dt: number, dissipation: number) => {
+      const u = use('advection');
+      gl.uniform2f(u.texelSize, velocity.texelX, velocity.texelY);
+      gl.uniform1i(u.uVelocity, bind(0, velocity.read.texture));
+      gl.uniform1i(u.uSource, bind(1, source.texture));
+      gl.uniform1f(u.dt, dt);
+      gl.uniform1f(u.dissipation, dissipation);
+      blit(target);
+    };
+
+    const updateSolids = () => {
+      if (!solidsDirty || touchDevice) return;
+      const mask = use('solidMask');
+      gl.uniform2f(mask.texelSize, velocity.texelX, velocity.texelY);
+      bindObstacles(mask);
+      blit(solidCells);
+      solidsDirty = false;
+    };
+
+    const step = (now: number, frameDt: number, scrolling: boolean, settling: boolean) => {
+      updateSolids();
+      if (settling) {
+        // With no new forces, carry the remaining currents forward with drag.
+        // A new stroke will project the current velocity with fresh pressure.
+        advect(velocity.read, velocity.write, frameDt, 2.8);
+        velocity.swap();
+        lastSolve = null;
+        return;
+      }
+
+      // Scroll events and dye still update every frame. Only the velocity
+      // solve runs less often, with the time since its previous update.
+      if (scrolling && lastSolve !== null && now - lastSolve + FRAME_TOLERANCE_MS < SCROLL_SOLVE_MS) return;
+      const pressureDecay = lastSolve === null ? 0 : PRESSURE_DECAY;
+      const dt = lastSolve === null ? frameDt : Math.min((now - lastSolve) / 1000, 1 / 30);
+      lastSolve = now;
       const tx = velocity.texelX;
       const ty = velocity.texelY;
+      advect(velocity.read, velocity.write, dt, VELOCITY_DISSIPATION);
+      velocity.swap();
 
-      let u = use('solidMask');
-      gl.uniform2f(u.texelSize, tx, ty);
-      bindObstacles(u);
-      blit(solidCells);
-
-      u = use('curl');
+      let u = use('curl');
       gl.uniform2f(u.texelSize, tx, ty);
       gl.uniform1i(u.uVelocity, bind(0, velocity.read.texture));
       blit(curl);
@@ -736,22 +920,18 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       u = use('divergence');
       gl.uniform2f(u.texelSize, tx, ty);
       gl.uniform1i(u.uVelocity, bind(0, velocity.read.texture));
+      gl.uniform1i(u.uPressure, bind(1, pressure.read.texture));
+      gl.uniform1f(u.decay, pressureDecay);
       gl.uniform1i(u.uSolid, bind(2, solidCells.texture));
       bindObstacles(u);
-      blit(divergence);
-
-      u = use('clear');
-      gl.uniform1i(u.uTexture, bind(0, pressure.read.texture));
-      gl.uniform1f(u.value, PRESSURE_DECAY);
       blit(pressure.write);
       pressure.swap();
 
       u = use('pressure');
       gl.uniform2f(u.texelSize, tx, ty);
-      gl.uniform1i(u.uDivergence, bind(0, divergence.texture));
-      gl.uniform1i(u.uSolid, bind(2, solidCells.texture));
-      for (let i = 0; i < PRESSURE_ITERATIONS; i += 1) {
-        gl.uniform1i(u.uPressure, bind(1, pressure.read.texture));
+      gl.uniform1i(u.uPressure, 1);
+      for (let i = 0; i < QUALITY[quality].pressurePasses; i += 1) {
+        bind(1, pressure.read.texture);
         blit(pressure.write);
         pressure.swap();
       }
@@ -760,112 +940,135 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       gl.uniform2f(u.texelSize, tx, ty);
       gl.uniform1i(u.uPressure, bind(0, pressure.read.texture));
       gl.uniform1i(u.uVelocity, bind(1, velocity.read.texture));
-      gl.uniform1i(u.uSolid, bind(2, solidCells.texture));
       bindObstacles(u);
       blit(velocity.write);
       velocity.swap();
-
-      u = use('advection');
-      gl.uniform2f(u.texelSize, tx, ty);
-      gl.uniform1i(u.uVelocity, bind(0, velocity.read.texture));
-      gl.uniform1i(u.uSource, bind(0, velocity.read.texture));
-      gl.uniform1f(u.dt, dt);
-      gl.uniform1f(u.dissipation, VELOCITY_DISSIPATION);
-      blit(velocity.write);
-      velocity.swap();
-
-      gl.uniform1i(u.uVelocity, bind(0, velocity.read.texture));
-      gl.uniform1i(u.uSource, bind(1, dye.read.texture));
-      gl.uniform1f(u.dissipation, DENSITY_DISSIPATION);
-      blit(dye.write);
-      dye.swap();
-
-      u = use('maskVelocity');
-      gl.uniform2f(u.texelSize, tx, ty);
-      gl.uniform1i(u.uVelocity, bind(0, velocity.read.texture));
-      gl.uniform1i(u.uSolid, bind(2, solidCells.texture));
-      bindObstacles(u);
-      blit(velocity.write);
-      velocity.swap();
-
-      u = use('maskDye');
-      gl.uniform2f(u.texelSize, dye.texelX, dye.texelY);
-      gl.uniform1i(u.uSource, bind(0, dye.read.texture));
-      gl.uniform1f(u.fade, 0.12);
-      bindObstacles(u);
-      blit(dye.write);
-      dye.swap();
     };
 
-    const render = () => {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    // The emitter drifts slowly. Interpolate two samples of its motion.
+    const drawSource = (target: Source, time: number) => {
+      const u = use('source');
+      gl.uniform2f(u.sceneY, SOURCE_SPAN, SOURCE_TOP);
+      gl.uniform1f(u.compact, Math.min(1, Math.max(0, (1050 - viewW()) / 360)));
+      gl.uniform1f(u.time, (time - start) / 1000);
+      blit(target);
+    };
+    const updateSource = (now: number) => {
+      if (now >= sourceEnd + SOURCE_INTERVAL_MS) {
+        // After sleep, the first frame needs only A. Compute B on the next
+        // frame so waking on scroll never runs the expensive shader twice.
+        sourceTime = now;
+        sourceEnd = now;
+        drawSource(sourceA, now);
+        return 0;
+      }
+      if (now >= sourceEnd) {
+        if (sourceEnd > sourceTime) [sourceA, sourceB] = [sourceB, sourceA];
+        sourceTime = sourceEnd;
+        sourceEnd += SOURCE_INTERVAL_MS;
+        drawSource(sourceB, sourceEnd);
+      }
+      return (now - sourceTime) / SOURCE_INTERVAL_MS;
+    };
+
+    const measureIntro = () => {
+      const box = document.querySelector('.hero__inner')?.getBoundingClientRect();
+      return box && { top: box.top + window.scrollY, height: box.height };
+    };
+    let hero = measureIntro();
+    const render = (dt: number, scrolling: boolean, relax: number) => {
+      // Only detailed, active strokes need the extra dye prediction pass.
+      const correct = seeded && dt > 0 && !scrolling && !relax;
+      if (correct) advect(dye.read, predicted, dt, 0);
+      // Gradually fit the same field to the viewport as the intro scrolls away.
+      const height = viewH();
+      const cover = hero?.height ? Math.max(0, Math.min(1, 1 - lastScrollY / hero.height)) : 0;
+      const scale = 1.76 / (height + ((hero?.height ?? height) - height) * cover);
+      const top = hero ? (hero.top - lastScrollY) * cover : 0;
+      const phase = updateSource(performance.now());
+      const paint = use(dt ? 'dye' : 'rest');
+      gl.uniform2f(paint.sceneY, height * scale / SOURCE_SPAN, (0.88 - SOURCE_BOTTOM + top * scale) / SOURCE_SPAN);
+      gl.uniform1f(paint.phase, phase);
+      gl.uniform1i(paint.sourceA, bind(5, sourceA.texture));
+      gl.uniform1i(paint.sourceB, bind(6, sourceB.texture));
+      if (!dt) {
+        if (seeded) {
+          // Old eddies must not restart when the next gesture wakes the page.
+          gl.bindFramebuffer(gl.FRAMEBUFFER, velocity.read.fbo);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          lastSolve = null;
+        }
+        seeded = false;
+        gl.uniform1f(paint.cover, cover);
+        blit(null);
+        return;
+      }
+      gl.uniform1i(paint.pigmentA, bind(7, sourceA.pigment));
+      gl.uniform1i(paint.pigmentB, bind(8, sourceB.pigment));
+      gl.uniform1f(paint.dt, seeded ? dt : 0);
+      gl.uniform1i(paint.correct, correct ? 1 : 0);
+      gl.uniform1f(paint.relax, relax);
+      gl.uniform2f(paint.texelSize, velocity.texelX, velocity.texelY);
+      gl.uniform1i(paint.uDye, bind(0, dye.read.texture));
+      gl.uniform1i(paint.uPredicted, bind(1, predicted.texture));
+      gl.uniform1i(paint.uVelocity, bind(2, velocity.read.texture));
+      gl.uniform1i(paint.uCurl, bind(3, curl.texture));
+      gl.uniform1i(paint.uSolid, bind(4, solidCells.texture));
+      blit(dye.write);
+      dye.swap();
+      seeded = true;
+
+      blur(dye.read, nearField);
+      blur(nearField, haze);
       const u = use('display');
-      gl.uniform1i(u.uTexture, bind(0, dye.read.texture));
-      gl.generateMipmap(gl.TEXTURE_2D);
-      gl.uniform2f(u.haloStep, 6 / viewW(), 6 / viewH());
-      gl.uniform1f(u.highlight, HIGHLIGHT_STRENGTH);
-      gl.uniform2f(u.dyeTexel, dye.texelX, dye.texelY);
-      gl.uniform1i(u.uVelocity, bind(1, velocity.read.texture));
-      gl.uniform1f(u.bloom, BLOOM);
-      gl.uniform1f(u.agitationGlow, AGITATION_GLOW);
-      gl.uniform1f(u.sparkle, SPARKLE);
-      gl.uniform1f(u.time, (performance.now() - start) / 1000);
-      bindObstacles(u);
+      gl.uniform1i(u.uDye, bind(0, dye.read.texture));
+      gl.uniform1i(u.uNear, bind(1, nearField.texture));
+      gl.uniform1i(u.uHaze, bind(2, haze.texture));
+      gl.uniform1f(u.cover, cover);
+      gl.uniform1i(u.uSolid, bind(3, solidCells.texture));
+      gl.uniform1f(u.obstacleStrength, obstacleStrength);
       blit(null);
     };
 
-    // ---- Colour and input ----------------------------------------------------
+    // ---- Input --------------------------------------------------------------
     const start = performance.now();
-    const currentColor = (offset = 0, boost = 1): [number, number, number] => {
-      const seconds = (performance.now() - start) / 1000;
-      const hue = HUE_CENTER + Math.sin(seconds * HUE_DRIFT_SPEED + offset * 12) * HUE_SWING;
-      const [r, g, b] = hsvToRgb(hue, 0.86, 1);
-      const k = COLOR_INTENSITY * boost;
-      return [r * k, g * k, b * k];
-    };
-
-    const pointer = { x: 0, y: 0, dx: 0, dy: 0, moved: false, seen: false };
-    let lastActivity = performance.now();
-    const queue: Array<() => void> = [];
+    const pointer = { x: 0, y: 0, dx: 0, dy: 0, seen: false };
+    let lastActivity = -Infinity;
+    const taps: Array<readonly [number, number]> = [];
     const toUv = (clientX: number, clientY: number) => [clientX / viewW(), 1 - clientY / viewH()] as const;
 
     const moveTo = (clientX: number, clientY: number) => {
       const [x, y] = toUv(clientX, clientY);
-      lastActivity = performance.now();
+      if (pointer.seen && pointer.x === x && pointer.y === y) return;
+      wake();
       if (!pointer.seen) {
+        pointer.dx = 0;
+        pointer.dy = 0;
         pointer.x = x;
         pointer.y = y;
         pointer.seen = true;
         return;
       }
-      let dx = x - pointer.x;
-      let dy = y - pointer.y;
-      const ratio = aspect();
-      if (ratio < 1) dx *= ratio;
-      if (ratio > 1) dy /= ratio;
-      pointer.dx += dx;
-      pointer.dy += dy;
+      pointer.dx += x - pointer.x;
+      pointer.dy += y - pointer.y;
       pointer.x = x;
       pointer.y = y;
-      pointer.moved = true;
     };
     const onPointerMove = (event: PointerEvent) => {
-      if (!enabled || event.pointerType === 'touch') return;
+      if (!running || event.pointerType === 'touch') return;
       moveTo(event.clientX, event.clientY);
     };
+    const onPointerOut = (event: PointerEvent) => {
+      // Re-entering the page starts a new stroke.
+      if (!event.relatedTarget && event.pointerType !== 'touch') pointer.seen = false;
+    };
     const burst = (clientX: number, clientY: number) => {
-      const [x, y] = toUv(clientX, clientY);
-      lastActivity = performance.now();
-      queue.push(() => {
-        for (let i = 0; i < 6; i += 1) {
-          const angle = (i / 6) * Math.PI * 2 + Math.random() * 0.4;
-          splat(x, y, Math.cos(angle) * 900, Math.sin(angle) * 900, currentColor(i * 0.05, 1.6), 1.2);
-        }
-      });
+      wake();
+      taps.push(toUv(clientX, clientY));
     };
     const onPointerDown = (event: PointerEvent) => {
       // Touches start scrolls, so they only burst on a tap (see onTouchEnd).
-      if (!enabled || event.pointerType === 'touch') return;
+      if (!running || event.pointerType === 'touch') return;
       burst(event.clientX, event.clientY);
     };
 
@@ -874,149 +1077,136 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     let touchStart = { x: 0, y: 0, time: 0 };
     const onTouchStart = (event: TouchEvent) => {
       const touch = event.touches[0];
-      if (!enabled || !touch) return;
+      if (!running || !touch) return;
       pointer.seen = false;
       touchStart = { x: touch.clientX, y: touch.clientY, time: performance.now() };
       moveTo(touch.clientX, touch.clientY);
     };
     const onTouchMove = (event: TouchEvent) => {
       const touch = event.touches[0];
-      if (!enabled || !touch) return;
+      if (!running || !touch) return;
       moveTo(touch.clientX, touch.clientY);
     };
     const onTouchEnd = (event: TouchEvent) => {
       const touch = event.changedTouches[0];
       pointer.seen = false;
-      if (!enabled || !touch) return;
+      if (!running || !touch || event.type === 'touchcancel') return;
       const moved = Math.hypot(touch.clientX - touchStart.x, touch.clientY - touchStart.y);
       if (moved < 10 && performance.now() - touchStart.time < 350) burst(touch.clientX, touch.clientY);
-    };
-
-    let nextAmbient = performance.now() + 600;
-    const ambient = (now: number) => {
-      if (now < nextAmbient || now - lastActivity < 2500) return;
-      nextAmbient = now + 2600 + Math.random() * 2200;
-      const fromLeft = Math.random() < 0.5;
-      const x = fromLeft ? 0.05 + Math.random() * 0.2 : 0.75 + Math.random() * 0.2;
-      const y = 0.15 + Math.random() * 0.7;
-      const angle = (fromLeft ? 0 : Math.PI) + (Math.random() - 0.5) * 1.2;
-      splat(x, y, Math.cos(angle) * 380, Math.sin(angle) * 380, currentColor(Math.random() * 0.15, 0.55), 2);
     };
 
     // ---- Loop ----------------------------------------------------------------
     let frame = 0;
     let running = false;
     let lastStep = performance.now();
+    let lastTarget = 0;
     let lastScrollY = window.scrollY;
+    let lastScrollAt = -Infinity;
 
-    // Adaptive quality: if active frames average slower than ~45fps over
-    // ~1.5s, drop a tier (at most twice). Ignores warm-up and idle frames.
-    let sampleFrames = -30;
-    let sampleTime = 0;
+    // Look for sustained missed frames. A single slow image load shouldn't
+    // permanently lower detail. Keep the current fluid when resizing the grid.
+    let slowFrames = 0;
     const adapt = (frameMs: number) => {
       if (quality >= QUALITY.length - 1) return;
-      sampleFrames += 1;
-      if (sampleFrames <= 0) return;
-      sampleTime += frameMs;
-      if (sampleFrames < 90) return;
-      const average = sampleTime / sampleFrames;
-      sampleFrames = 0;
-      sampleTime = 0;
-      if (average > 22) {
+      // At 72–75 Hz, two refreshes (up to 28 ms) are sometimes expected.
+      slowFrames = Math.max(0, slowFrames + (frameMs > 28 ? 1 : -0.25));
+      if (slowFrames >= 5) {
+        slowFrames = 0;
         quality += 1;
         resizeCanvas();
-        initTargets();
+        initTargets(true);
       }
     };
 
+    const schedule = () => {
+      if (running && !frame) frame = window.requestAnimationFrame(loop);
+    };
+    const wake = () => {
+      if (!running) return;
+      lastActivity = performance.now();
+      schedule();
+    };
     const loop = (now: number) => {
-      frame = window.requestAnimationFrame(loop);
+      frame = 0;
       const scrollY = window.scrollY;
       const scrolled = scrollY - lastScrollY;
-      if (scrolled !== 0) lastActivity = now;
-      const idle = now - lastActivity > IDLE_AFTER_MS;
+      const age = now - lastActivity;
+      const idle = age > IDLE_AFTER_MS;
       const elapsed = now - lastStep;
-      if (elapsed < (idle ? IDLE_FRAME_MS : ACTIVE_FRAME_MS)) return;
+      const introVisible = hero && scrollY < hero.height;
+      if (!idle || (introVisible && document.hasFocus())) schedule();
+      // Keep presenting at the active cadence through the entire fade.
+      const interval = idle && !seeded ? IDLE_FRAME_MS : ACTIVE_FRAME_MS;
+      // Keep the cadence anchored to the target time. A slightly early vsync
+      // should not turn a 16 ms frame into a 33 ms gap, including on wake-up.
+      const target = lastTarget + interval;
+      if (frame && now + FRAME_TOLERANCE_MS < target) return;
+      lastTarget = now - target >= interval ? now : target;
       lastStep = now;
-      if (!idle && elapsed < 250) adapt(elapsed);
-      const dt = Math.min(elapsed / 1000, 1 / 60);
+      if (!idle && seeded && elapsed < 250) adapt(elapsed);
+      const dt = Math.min(Math.max(1, elapsed) / 1000, 1 / 30);
 
-      // Obstacles: shift the band with the scroll; redraw only when needed.
       lastScrollY = scrollY;
       const viewHeight = viewH();
       if (!touchDevice) {
-        if (pageDirty || scrollY < bandTop + viewHeight * 0.25 || scrollY > bandTop + viewHeight * 1.75) renderPageBand();
-        updateFixed();
+        if (pageDirty) renderPageMask();
+        if (scrolled || !fixedSignature) {
+          updateFixed();
+          solidsDirty = true;
+        }
+        maskTransform.a = -viewHeight / pageHeight;
+        maskTransform.b = (scrollY + viewHeight) / pageHeight;
       }
-      // Map screen uv.y (1 = top) to the unflipped band texture (0 = band top).
-      maskTransform.a = -viewHeight / bandHeight;
-      maskTransform.b = (scrollY - bandTop + viewHeight) / bandHeight;
       // Scrolling moves the solids through the smoke, so they push it along.
-      const target = dt > 0 ? ((scrolled / viewHeight) * velocity.height) / dt : 0;
-      scrollVelocity.y += (Math.max(-900, Math.min(900, target)) - scrollVelocity.y) * 0.5;
+      const scrollSpeed = Math.max(-0.65, Math.min(0.65, scrolled / (viewHeight * dt)));
+      scrollVelocity.y += (scrollSpeed * velocity.height - scrollVelocity.y) * 0.5;
 
-      // Mouse-wheel/trackpad scrolling stirs the smoke under the cursor only.
-      // (On touch devices the finger itself stirs it, via touchmove.)
-      if (!touchDevice && pointer.seen && Math.abs(scrolled) > 1) {
-        const push = (scrolled / viewHeight) * SPLAT_FORCE * 0.6;
-        splat(pointer.x, pointer.y, 0, push, currentColor(0, Math.min(Math.abs(scrolled) / viewHeight * 20, 0.7)));
+      // Wheel events can be further apart than display frames. Stay on the
+      // same transport method through the gaps, including direction changes.
+      if (scrolled) lastScrollAt = now;
+      const scrolling = now - lastScrollAt < SCROLL_GRACE_MS;
+      // Release a fraction of the remaining dye each frame. Finishing on the
+      // live source avoids snapping back even after two large waves meet.
+      const settling = !idle && age > SETTLE_AFTER_MS && !scrolling;
+      const relax = settling ? elapsed / (IDLE_AFTER_MS - age + elapsed) : 0;
+      if (!idle) {
+        if (!touchDevice && pointer.seen && Math.abs(scrolled) > 1) {
+          stir(pointer.x, pointer.y, 0, scrollSpeed * dt * 0.5, dt);
+        }
+        for (const [x, y] of taps) stir(x, y, 0, 0, dt, true);
+        taps.length = 0;
+        if (pointer.dx || pointer.dy) {
+          stir(pointer.x, pointer.y, pointer.dx, pointer.dy, dt);
+          pointer.dx = 0;
+          pointer.dy = 0;
+        }
+        step(now, dt, scrolling, settling);
       }
-      queue.splice(0).forEach((run) => run());
-      if (pointer.moved) {
-        // Dye scales with pointer speed: a slow drift leaves a wisp, a flick a plume.
-        const amount = Math.min(Math.max(Math.hypot(pointer.dx, pointer.dy) * 110, 0.12), 1.1);
-        splat(pointer.x, pointer.y, pointer.dx * SPLAT_FORCE, pointer.dy * SPLAT_FORCE, currentColor(0, amount));
-        pointer.dx = 0;
-        pointer.dy = 0;
-        pointer.moved = false;
-      }
-      ambient(now);
-      step(dt);
-      render();
+      render(idle ? 0 : dt, scrolling, relax);
     };
 
     const startLoop = () => {
-      if (running || !enabled || document.hidden || reducedMotion.matches) return;
+      if (running || document.hidden || reducedMotion.matches || gl.isContextLost()) return;
+      canvas.dataset.live = '';
       running = true;
       lastStep = performance.now();
+      lastTarget = 0;
       lastScrollY = window.scrollY;
-      frame = window.requestAnimationFrame(loop);
+      schedule();
     };
     const stopLoop = () => {
       running = false;
       window.cancelAnimationFrame(frame);
-    };
-
-    // Paused while another background is showing; resumes with a soft bloom
-    // so the smoke fades in with something to see.
-    let enabled = runningRef.current;
-    controlRef.current = {
-      setRunning: (value: boolean) => {
-        if (value === enabled) return;
-        enabled = value;
-        if (!value) {
-          stopLoop();
-          return;
-        }
-        pointer.seen = false;
-        pageDirty = true;
-        for (let i = 0; i < 3; i += 1) {
-          queue.push(() => {
-            const fromLeft = i % 2 === 0;
-            const angle = (fromLeft ? 0 : Math.PI) + (Math.random() - 0.5);
-            splat(fromLeft ? 0.1 + Math.random() * 0.2 : 0.7 + Math.random() * 0.2, 0.2 + Math.random() * 0.6,
-              Math.cos(angle) * 420, Math.sin(angle) * 420, currentColor(i * 0.08, 0.8), 2.4);
-          });
-        }
-        startLoop();
-      },
+      frame = 0;
     };
 
     // ---- Invalidation --------------------------------------------------------
     const invalidate = () => {
+      hero = measureIntro();
       collected = false;
       pageDirty = true;
       fixedSignature = '';
+      schedule();
     };
     let invalidateTimer = 0;
     const invalidateSoon = () => {
@@ -1024,20 +1214,12 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
       invalidateTimer = window.setTimeout(invalidate, 120);
     };
     // DOM changes (route changes, gallery, menus) and layout changes (images
-    // loading, reveals) are the only times the obstacle map needs redrawing.
+    // loading, responsive text) are the only times the obstacle map needs redrawing.
     const mutations = new MutationObserver(invalidateSoon);
-    mutations.observe(document.body, { childList: true, subtree: true, characterData: true });
+    mutations.observe(document.body, { childList: true, subtree: true });
     const layout = typeof ResizeObserver === 'function' ? new ResizeObserver(invalidateSoon) : null;
     layout?.observe(document.body);
-    // Reveal animations slide content a few pixels; redraw (without
-    // re-collecting) once they settle.
-    let settleTimer = 0;
-    const onTransitionEnd = (event: TransitionEvent) => {
-      if (!(event.target instanceof Element) || !event.target.classList.contains('reveal')) return;
-      window.clearTimeout(settleTimer);
-      settleTimer = window.setTimeout(() => { pageDirty = true; }, 60);
-    };
-    document.addEventListener('transitionend', onTransitionEnd);
+
     const onFontsLoaded = () => {
       runCacheReset();
       invalidate();
@@ -1049,22 +1231,34 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     let resizeTimer = 0;
     let lastWidth = viewW();
     let lastHeight = viewH();
+    let lastRatio = window.devicePixelRatio;
     const onResize = () => {
       window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
         // The canvas box only changes on real resizes/rotations, not when
         // mobile toolbars slide in and out.
-        if (viewW() === lastWidth && viewH() === lastHeight) return;
+        if (viewW() === lastWidth && viewH() === lastHeight && window.devicePixelRatio === lastRatio) return;
         lastWidth = viewW();
         lastHeight = viewH();
+        lastRatio = window.devicePixelRatio;
+        quality = startingQuality();
+        slowFrames = 0;
         resizeCanvas();
         initTargets();
         invalidate();
       }, 150);
     };
+    // A browser can reclaim a backgrounded tab's WebGL context, especially on
+    // phones. Show the still image until all GPU resources are rebuilt.
+    const onContextLost = (event: Event) => {
+      event.preventDefault();
+      delete canvas.dataset.live;
+      stopLoop();
+    };
     const onVisibility = () => (document.hidden ? stopLoop() : startLoop());
     const onMotionChange = () => {
       if (reducedMotion.matches) {
+        delete canvas.dataset.live;
         stopLoop();
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.clearColor(0, 0, 0, 0);
@@ -1078,40 +1272,51 @@ const FluidSmoke = ({ visible = true, running: runningProp = true }: FluidSmokeP
     initTargets();
     startLoop();
 
+    window.addEventListener('scroll', wake, { passive: true });
     window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerout', onPointerOut);
     window.addEventListener('pointerdown', onPointerDown, { passive: true });
     window.addEventListener('touchstart', onTouchStart, { passive: true });
     window.addEventListener('touchmove', onTouchMove, { passive: true });
     window.addEventListener('touchend', onTouchEnd, { passive: true });
     window.addEventListener('touchcancel', onTouchEnd, { passive: true });
     window.addEventListener('resize', onResize);
+    window.addEventListener('focus', schedule);
     document.addEventListener('visibilitychange', onVisibility);
     reducedMotion.addEventListener?.('change', onMotionChange);
+    canvas.addEventListener('webglcontextlost', onContextLost);
+    canvas.addEventListener('webglcontextrestored', restart);
 
     return () => {
       stopLoop();
-      controlRef.current = null;
       window.clearTimeout(resizeTimer);
       window.clearTimeout(invalidateTimer);
-      window.clearTimeout(settleTimer);
-      document.removeEventListener('transitionend', onTransitionEnd);
       mutations.disconnect();
       layout?.disconnect();
       document.fonts?.removeEventListener?.('loadingdone', onFontsLoaded);
+      window.removeEventListener('scroll', wake);
       window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerout', onPointerOut);
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('touchstart', onTouchStart);
       window.removeEventListener('touchmove', onTouchMove);
       window.removeEventListener('touchend', onTouchEnd);
       window.removeEventListener('touchcancel', onTouchEnd);
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('focus', schedule);
       document.removeEventListener('visibilitychange', onVisibility);
       reducedMotion.removeEventListener?.('change', onMotionChange);
+      canvas.removeEventListener('webglcontextlost', onContextLost);
+      canvas.removeEventListener('webglcontextrestored', restart);
       disposeTargets();
       gl.deleteTexture(pageTexture);
       gl.deleteTexture(fixedTexture);
+      gl.deleteBuffer(vertices);
+      gl.deleteBuffer(indices);
+      gl.useProgram(null);
+      Object.values(programs).forEach(({ program }) => gl.deleteProgram(program));
     };
-  }, []);
+  }, [generation]);
 
   return <canvas ref={canvasRef} className={`fluid-smoke ${visible ? '' : 'is-hidden'}`} aria-hidden="true" />;
 };
